@@ -67,8 +67,19 @@ COLUMNAS_NOTA = [
     ("transportadora_placa",          "transportadora.placa"),
     ("peso_bruto",                    "peso_bruto"),
     ("peso_liquido",                  "peso_liquido"),
+    ("peso_estimado_kg",              "peso_estimado_kg"),
     ("volume_litros",                 "volume_litros"),
     ("dados_adicionais",              "dados_adicionais"),
+    # --- rastreabilidade / qualidade (novos campos de auditoria) -----------
+    ("id_documento",                  "id_documento"),
+    ("caminho_relativo",              "caminho_relativo"),
+    ("chave_metodo",                  "chave_metodo"),
+    ("chave_confianca",               "chave_confianca"),
+    ("numero_nota_normalizado",       "numero_nota_normalizado"),
+    ("emitente_uf",                   "emitente.uf"),
+    ("chave_uf",                      "chave_uf"),
+    ("revisao_manual",                "revisao_manual"),
+    ("alertas",                       "alertas"),
 ]
 
 # Columnas de cada produto (dentro do arreglo "produtos").
@@ -89,6 +100,18 @@ COLUMNAS_PRODUCTO = [
     ("produto_valor_icms",     "valor_icms"),
     ("produto_valor_ipi",      "valor_ipi"),
     ("produto_alicuota",       "aliquota"),
+    # --- descricao/classificacao do insumo (prioridade do projeto) ---------
+    ("produto_descricao_original",     "descricao_original"),
+    ("produto_nome_normalizado",       "nome_produto_normalizado"),
+    ("produto_categoria",              "categoria"),
+    ("produto_subcategoria",           "subcategoria"),
+    ("produto_formulacao",             "formulacao"),
+    ("produto_confianca_classificacao", "confianca_classificacao"),
+    ("produto_codigo_original",        "codigo_original"),
+    ("produto_lote",                   "lote"),
+    ("produto_registro_mapa",          "registro_mapa"),
+    ("produto_revisao_manual",         "revisao_manual"),
+    ("produto_alertas",                "alertas"),
 ]
 
 # Campos marcados por padrao no grid/filtro de colunas da interface.
@@ -145,13 +168,18 @@ def _como_texto_literal(valor):
 
 
 def _celda(valor):
-    """Convierte un valor del JSON a texto de celda (ver regras abaixo)."""
+    """Converte un valor del JSON a texto de celda (ver regras abaixo)."""
     if valor is None:
         return ""
     if valor is True:
         return "SI"
     if valor is False:
         return "NAO"
+    if isinstance(valor, (list, tuple)):
+        # ex.: 'alertas' - uma celula por linha do relatorio
+        return " | ".join(_celda(v) for v in valor)
+    if isinstance(valor, dict):
+        return json.dumps(valor, ensure_ascii=False)
     if isinstance(valor, (int, float)):
         return _numero_a_texto(valor)
     # texto: chave de acesso / digitos longos preservados como ="..."

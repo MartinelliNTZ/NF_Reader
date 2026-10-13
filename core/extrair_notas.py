@@ -1,28 +1,49 @@
 # -*- coding: utf-8 -*-
-"""
-Extrai informacoes de Notas Fiscais (NF-e / DANFE) a partir de arquivos PDF
-(pastas e subpastas da raiz), usando a CHAVE DE ACESSO como chave de um JSON
-acumulador.
+"""Extracao de Notas Fiscais (NF-e / DANFE) de PDFs em pasta e subpastas.
+
+Pipeline (etapas independentes e testaveis)
+------------------------------------------
+    A. leitura        -> core/leitura_documento.py  (texto nativo x OCR,
+                         bounding box, confianca, posicoes normalizadas)
+    B. espaco         -> core/leitura_documento.py  (bbox/posicao por token)
+    C. secoes         -> core/tabela_produtos.py    (ancoras de cada bloco)
+    D. tabelas        -> core/tabela_produtos.py    (linhas, colunas, itens)
+    E. candidatos     -> core/tabela_produtos.py + este modulo (escolhe o valor
+                         de cada campo por evidencia, guardando a procedencia)
+    F. validacao      -> core/validar_fiscal.py     (chave, numero, pesos,
+                         quantidades, duplicidade) + core/classificador_produtos.py
+
+Prioridades (nesta ordem): descricao completa do produto, nome normalizado,
+chave de acesso, numero da NF, peso bruto, peso liquido, quantidade e
+classificacao do produto. Campos secundarios (data, serie, emitente,
+destinatario, NCM, CFOP, precos) sao preservados.
+
+Regras de ouro
+--------------
+* NUNCA criar produto que nao exista no documento;
+* NUNCA perder produto identificavel;
+* NUNCA inventar chave/valor: o digito verificador nao e "reparado" apenas para
+  passar - so se recalcula quando os 43 digitos aparecem integralmente e a
+  estrutura (UF, modelo, CNPJ, serie, numero) confere com o documento;
+* preservar ``descricao_original`` (texto do OCR) e ``nome_produto_normalizado``
+  em campos SEPARADOS.
+
+Compatibilidade: a linha de comando (``--raiz``, ``--json``, ``--dpi``,
+``--sem-ocr``, ``--so-novas``, ``--log``) e a estrutura do JSON acumulador sao
+mantidas; o registro ganhou campos de auditoria/deduplicacao.
 
 Uso:
-    python core/extrair_notas.py [--raiz PASTA] [--json ARQUIVO.json] [--dpi 300]
-                                 [--sem-ocr]
+    python core/extrair_notas.py [--raiz PASTA] [--json ARQ.json] [--dpi 300]
+                                 [--sem-ocr] [--so-novas] [--log ARQ.log]
 
-Requisitos:  pip install pymupdf opencv-python rapidocr-onnxruntime
-
-Se o JSON ja existe: para cada PDF a chave ja existente e ATUALIZADA,
-chaves novas sao INSERIDAS. PDFs que nao puderem ser processados sao pulados
-e listados no resumo final com o motivo.
-
-Cada registro guarda o campo "status_extracao": "completa" o "parcial".
-Se a chave de acesso encontrada tem o digito verificador invalido (por
-exemplo por erro de OCR), o PDF NAO e descartado: os dados possibles sao
-extraidos e guardados como PARCIAIS, com o motivo em
-"motivo_extracao_parcial".
+Requisitos: pip install pymupdf opencv-python rapidocr-onnxruntime
 """
+
+from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -31,196 +52,95 @@ import traceback
 import unicodedata
 from pathlib import Path
 
-try:
-    import pymupdf  # versao nova (1.24+)
-except ImportError:
-    import fitz as pymupdf  # versao antiga
-
-try:
-    from .normalizar_numeros import (generar_reporte, normalizar_campos_numericos,
+try:  # executado como pacote: core.extrair_notas
+    from .classificador_produtos import classificar
+    from .leitura_documento import (DPI_REFERENCIA, ler_documento,
+                                    ler_paginas_texto, obter_engine_ocr,
+                                    reler_regiao)
+    from .normalizar_numeros import (generar_reporte,
+                                     normalizar_campos_numericos,
                                      normalizar_numero)
-except ImportError:  # ejecucion directa: python core/extrair_notas.py
-    from normalizar_numeros import (generar_reporte, normalizar_campos_numericos,
-                                    normalizar_numero)
-
-try:
     from .rastreio import configurar_log, log
-except ImportError:  # ejecucion directa: python core/extrair_notas.py
+    from .tabela_produtos import (UNIDADES_VOLUME, detectar_secoes,
+                                  extrair_produtos_do_documento)
+    from .validar_fiscal import (UF_POR_CODIGO, decompor_chave, escolher_chave,
+                                 montar_contexto, validar_consistencia)
+except ImportError:  # execucao direta: python core/extrair_notas.py
+    from classificador_produtos import classificar
+    from leitura_documento import (DPI_REFERENCIA, ler_documento,
+                                   ler_paginas_texto, obter_engine_ocr,
+                                   reler_regiao)
+    from normalizar_numeros import (generar_reporte,
+                                    normalizar_campos_numericos,
+                                    normalizar_numero)
     from rastreio import configurar_log, log
+    from tabela_produtos import (UNIDADES_VOLUME, detectar_secoes,
+                                 extrair_produtos_do_documento)
+    from validar_fiscal import (UF_POR_CODIGO, decompor_chave, escolher_chave,
+                                montar_contexto, validar_consistencia)
 
 # ---------------------------------------------------------------------------
-# Utilidades de normalizacao
+# Utilidades de normalizacao de texto
 # ---------------------------------------------------------------------------
 
 def _sem_acentos(texto):
-    s = unicodedata.normalize("NFKD", texto)
+    s = unicodedata.normalize("NFKD", str(texto))
     return "".join(c for c in s if not unicodedata.combining(c))
 
 
 def normaliza(texto):
-    """Lowercase sem acentos, mantendo pontuacao."""
+    """Minusculas sem acento, mantendo pontuacao."""
     return _sem_acentos(str(texto)).lower()
 
 
 def compacta(texto):
     """Somente letras/digitos, tudo junto - usado p/ casar rotulos."""
-    t = normaliza(texto)
-    return "".join(c for c in t if c.isalnum())
+    return "".join(c for c in normaliza(texto) if c.isalnum())
 
 
 REG_DATA = r"\d{2}/\d{2}/\d{4}"
 REG_CNPJ = r"\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}"
 REG_CPF = r"\d{3}\.\d{3}\.\d{3}-\d{2}"
-REG_VALOR = r"\d{1,3}(?:\.\d{3})*,\d{2}"
-# variante tolerante: OCR troca a virgula decimal por ponto ("11.284.80")
-REG_VALOR_TOL = r"\d{1,3}(?:[.,]\d{3})*[.,]\d{2}"
-# peso (bruto/liquido) impresso no bloco VOLUMES TRANSPORTADOS do DANFE:
-# aceita "0", "37.000,000", "36.000,00", "48000" ...
+# valor monetario: estrutura estrita (milhar com '.', decimal com ',')...
+REG_VALOR = r"\d{1,3}(?:\.\d{3})*,\d{2}(?!\d)"
+# ...e variante tolerante (OCR troca a virgula decimal por ponto e/ou corta
+# decimais: "215.380,4", "11.284.80"). O lookahead final evita capturar apenas
+# um PEDACO do numero (era assim que "215.380,4" virava "215.38").
+REG_VALOR_TOL = r"\d{1,3}(?:[.,]\d{3})*[.,]\d{1,4}(?!\d)"
+# peso (bruto/liquido) no bloco VOLUMES TRANSPORTADOS do DANFE
 REG_PESO = r"([0-9][0-9.,]{0,14})"
 
+
+
 # ---------------------------------------------------------------------------
-# Nomenclaturas de peso no DANFE. A comparacao e feita sobre o texto
-# COMPACTADO (minusculas, sem acento e sem pontuacao) e por SUBSTRING, logo
-# cada item cobre tambem as formas que o contem ("peso liquido kg" cobre
-# "peso liquido"). As variantes abaixo cobrem os erros tipicos do OCR:
-#   'O' -> '0'        PESO LIQUID0, PES0 LIQUID0, PESO LIQUD0
-#   'I'/'l' -> '1'    PESO L1QUIDO, PESO L1QUID0
-#   'Q' -> 'O'        PESO LIOUIDO, PESO LIOU1DO
-#   letra trocada     PESO LIQDO, PESO LlQUIDO, PESO LIQULDO (LIQUlDO)
-#   rotulo cortado    PESO LIQ. / PESO LIQ (a caixa corta o fim do rotulo)
-#   unidade colada    PESO LIQUIDO KG / KGS / LIQUIDOKG / LÍQUIDO (KG)
+# Etapa E - localizacao de rotulos e escolha do valor (por evidencia)
 # ---------------------------------------------------------------------------
+# A comparacao de rotulos e feita sobre o texto COMPACTADO (minusculas, sem
+# acento e sem pontuacao) e por SUBSTRING, cobrindo as deformacoes do OCR.
+
 ROTULOS_PESO_LIQUIDO = (
-    # grafia correta (com/sem acento, caixa alta/baixa)
-    "peso liquido", "peso líquido", "pêso líquido",
-    # OCR: 'O' lido como '0'
-    "peso liquid0", "pes0 liquido", "pes0 liquid0",
-    # OCR: 'I' / 'l' lidos como '1'
-    "peso l1quido", "peso l1quid0",
-    # OCR: 'Q' lido como 'O' / 'U'
-    "peso liouido", "peso liou1do",
-    # OCR: letras trocadas / fora de ordem ('LIQULDO' e 'LIQUlDO')
+    "peso liquido", "peso l\u00edquido", "p\u00easo l\u00edquido",
+    "peso liquid0", "pes0 liquido", "pes0 liquid0",      # OCR: O -> 0
+    "peso l1quido", "peso l1quid0",                       # OCR: I/l -> 1
+    "peso liouido", "peso liou1do",                       # OCR: Q -> O
     "peso liquldo", "peso llquido", "peso liqdo", "peso liqud0",
-    # unidade colada ao rotulo (KG / KGS)
-    "peso liquido kg", "peso líquido (kg)", "peso liquido kgs",
+    "peso liquido kg", "peso l\u00edquido (kg)", "peso liquido kgs",
     "peso liquidokg",
-    # rotulo cortado / abreviado - cobre tambem TODAS as formas acima
-    "peso liq",
+    "peso liq",                                           # rotulo cortado
 )
 
 ROTULOS_PESO_BRUTO = (
-    "peso bruto",
-    "peso bruto kg",
-    "peso brut0",           # OCR: 'O' -> '0'
-    "pes0 bruto",           # OCR: 'O' -> '0'
-    "peso brutto",          # OCR: letra duplicada
-    "peso bru",             # rotulo cortado (PESO BRU.)
+    "peso bruto", "peso bruto kg", "peso brut0", "pes0 bruto", "peso brutto",
+    "peso bru",
 )
 
-
-def validar_chave(chave):
-    """Valida chave de acesso NFe de 44 digitos (modulo 11)."""
-    chave = "".join(c for c in chave if c.isdigit())
-    if len(chave) != 44:
-        return False
-    soma = 0
-    peso = 2
-    for d in reversed(chave[:43]):
-        soma += int(d) * peso
-        peso = peso + 1 if peso < 9 else 2
-    dv = 11 - (soma % 11)
-    if dv >= 10:
-        dv = 0
-    return str(dv) == chave[43]
-
-
-# ---------------------------------------------------------------------------
-# Leitura do PDF: texto embutido ou OCR (RapidOCR)
-# ---------------------------------------------------------------------------
-
-ESCALA = 300 / 72.0  # converte pontos do PDF p/ mesma escala do OCR a 300dpi
-
-
-def ler_paginas_texto(caminho):
-    """Tenta extrair texto com coordenadas diretamente do PDF."""
-    itens = []
-    doc = pymupdf.open(caminho)
-    try:
-        for p in doc:
-            palavras = p.get_text("words")  # x0,y0,x1,y1,palavra,...
-            for (x0, y0, x1, y1, pal, *_resto) in palavras:
-                itens.append({
-                    "texto": pal,
-                    "x": (x0 + x1) / 2 * ESCALA,
-                    "y": (y0 + y1) / 2 * ESCALA,
-                    "conf": 1.0,
-                    "pagina": p.number + 1,
-                })
-    finally:
-        doc.close()
-    return itens if itens else None
-
-
-_OCR_ENGINE = None
-
-
-def obter_engine_ocr():
-    global _OCR_ENGINE
-    if _OCR_ENGINE is None:
-        print(">> Inicializando motor de OCR (RapidOCR)...")
-        from rapidocr_onnxruntime import RapidOCR
-        _OCR_ENGINE = RapidOCR()
-    return _OCR_ENGINE
-
-
-def _itens_da_pagina(img_bgr, engine, pagina):
-    resultado, _elapse = engine(img_bgr)
-    itens = []
-    if not resultado:  # quando nao detecta nada, resultado e None
-        return itens
-    for box, texto, conf in resultado:
-        xs = [p[0] for p in box]
-        ys = [p[1] for p in box]
-        itens.append({
-            "texto": texto,
-            "x": (min(xs) + max(xs)) / 2,
-            "y": (min(ys) + max(ys)) / 2,
-            "conf": float(conf),
-            "pagina": pagina,
-        })
-    return itens
-
-
-def ler_paginas_ocr(caminho, engine, dpi):
-    itens = []
-    import io
-    import numpy as np
-
-    doc = pymupdf.open(caminho)
-    try:
-        for p in doc:
-            pix = p.get_pixmap(dpi=dpi)
-            img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
-                pix.height, pix.width, pix.n)
-            if pix.n == 4:
-                import cv2
-                img = cv2.cvtColor(img, cv2.COLOR_RGBA2BGR)
-            itens_pag = _itens_da_pagina(img, engine, p.number + 1)
-            itens.extend(itens_pag)
-    finally:
-        doc.close()
-    return itens
-# ---------------------------------------------------------------------------
-# Helpers de extracao de campos
-# ---------------------------------------------------------------------------
-
-# rotulos que NUNCA sao "valores" (excluidos ao buscar o valor ao lado)
+# Rotulos que NUNCA sao "valores" (excluidos ao buscar o valor ao lado).
 ROTULOS_EXCLUIR = {
     "nomerazaosocial", "razaosocial", "social", "destinatarioremetente",
-    "cnpjcpf", "cnpicpf", "cnpi", "cnpj", "cpfcnpj", "datadeemissao", "datadeentradasaida",
-    "datadeentradasaid", "dataderecebimento", "endereco", "municipio",
-    "bairro", "cep", "uf", "pais", "fonefax", "fone", "inscricaoestadual",
-    "inscricao", "estadual", "hora",
+    "cnpjcpf", "cnpicpf", "cnpi", "cnpj", "cpfcnpj", "datadeemissao",
+    "datadeentradasaida", "datadeentradasaid", "dataderecebimento", "endereco",
+    "municipio", "bairro", "cep", "uf", "pais", "fonefax", "fone",
+    "inscricaoestadual", "inscricao", "estadual", "hora",
     "inscestadualsubtributaria", "serie", "valordanota",
     "naturezadaoperacao", "naturaleza", "protdeautorizacao", "protocolo",
     "chavedeacesso", "formadepagamento", "formapagamento", "valortroco",
@@ -229,36 +149,16 @@ ROTULOS_EXCLUIR = {
     "valordoicmsdesubstituicao", "basedecalculodoicmsdesubstituicao",
     "valortotaldanota", "vlraproxdostributos", "codigoannt",
     "placadoveiculo", "placadovehiculo", "pesobruto", "pesoliquido",
-    "numeracao", "marca", "especie", "quantidade",
-    "dadosdoprodutoservicos", "dadosdoprodutoservicios",
-    "dadosadicionais", "datosadicionais", "informacoescomplementarias",
-    "reservadoaofisco", "identificadaeassinatura",
-    "osprodutosconstantesn", "transportadorvolumestransportados",
-    "transportador", "datadeemisao", "crtcodigoregime", "crtcodigo",
-    "3regimennormal", "normal", "folha", "consultaautenticidadenoportalnacionaldanfe",
+    "numeracao", "marca", "especie", "quantidade", "dadosdoprodutoservicos",
+    "dadosdoprodutoservicios", "dadosadicionais", "datosadicionais",
+    "informacoescomplementarias", "reservadoaofisco",
+    "identificadaeassinatura", "osprodutosconstantesn",
+    "transportadorvolumestransportados", "transportador", "datadeemisao",
+    "crtcodigoregime", "crtcodigo", "3regimennormal", "normal", "folha",
+    "consultaautenticidadenoportalnacionaldanfe",
     "wwwnfefazendagovbrportal", "ounositedasafautorizadora",
     "documentoauxiliarda", "notafiscaleletronica", "fretes",
 }
-
-
-def achar_rotulo(itens, rotulos, y_min=0, y_max=1e18, pagina=None):
-    """Faz match por substring do compacto de cada token de texto."""
-    alvos = [compacta(r) for r in rotulos]
-    cands = []
-    for e in itens:
-        if not (y_min <= e["y"] <= y_max):
-            continue
-        if pagina is not None and e["pagina"] != pagina:
-            continue
-        cands.append(e)
-    for e in cands:
-        ct = compacta(e["texto"])
-        for alvo in alvos:
-            if alvo and alvo in ct:
-                return e
-    # Segunda passada: rotulos partidos em varios tokens da mesma linha
-    # (ex.: "PESO" + "BRUTO", "VALOR" + "TOTAL" + "DA" + "NOTA").
-    return achar_rotulo_multitoken(cands, alvos)
 
 
 def _juntar_linhas(cands, dy_max=16, gap_max=180):
@@ -277,28 +177,20 @@ def _juntar_linhas(cands, dy_max=16, gap_max=180):
 
 
 def achar_rotulo_multitoken(cands, alvos):
-    """Match de rotulo unindo tokens adjacentes da mesma linha.
-
-    'cands' sao os tokens ja filtrados (janela/pagina) e 'alvos' os rotulos
-    ja compactados. Devolve o primeiro token do trecho que casou (ou None).
-    Complementa achar_rotulo, que so casa rotulos inteiros em um unico token.
-    """
+    """Match de rotulo unindo tokens adjacentes da mesma linha."""
     for linha in _juntar_linhas(cands):
-        # compactos por token com posicoes no concatenado
         partes = [compacta(e["texto"]) for e in linha]
         concat = "".join(partes)
         for alvo in alvos:
             if not alvo or alvo not in concat:
                 continue
-            # encontra a ocorrencia e mapeia de volta ao token de origem
             pos = concat.find(alvo)
             acc = 0
             for tok, part in zip(linha, partes):
                 if acc <= pos < acc + len(part) or (pos < acc <= pos + len(alvo)):
                     return tok
                 acc += len(part)
-    # 3) fuzzy (typos do emissor / OCR, ex.: 'ADICIOINAIS'): janela deslizante
-    # com no maximo 1 erro, ainda na mesma linha de tokens
+    # fuzzy (typos do emissor/OCR, ex.: 'ADICIOINAIS')
     for linha in _juntar_linhas(cands):
         partes = [compacta(e["texto"]) for e in linha]
         concat = "".join(partes)
@@ -317,18 +209,30 @@ def achar_rotulo_multitoken(cands, alvos):
                         continue
                     acc = 0
                     for tok, part in zip(linha, partes):
-                        if acc <= i < acc + len(part) or (
-                                i < acc <= i + n):
+                        if acc <= i < acc + len(part) or (i < acc <= i + n):
                             return tok
                         acc += len(part)
     return None
 
 
+def achar_rotulo(itens, rotulos, y_min=0, y_max=1e18, pagina=None):
+    """Localiza o token de um rotulo (por substring do texto compactado)."""
+    alvos = [compacta(r) for r in rotulos]
+    cands = [e for e in itens
+             if y_min <= e["y"] <= y_max
+             and (pagina is None or e["pagina"] == pagina)]
+    for e in cands:
+        ct = compacta(e["texto"])
+        for alvo in alvos:
+            if alvo and alvo in ct:
+                return e
+    return achar_rotulo_multitoken(cands, alvos)
+
+
 def _token_valor(itens, rotulo, padrao, margem=45, abre_lado=False,
                  y_min=None, y_max=None, pagina=None, lado="direita"):
     """Procura o TOKEN do valor na mesma linha (ao lado) ou na linha de baixo."""
-    x0 = rotulo["x"]
-    y0 = rotulo["y"]
+    x0, y0 = rotulo["x"], rotulo["y"]
     cand = []
     for e in itens:
         if pagina is not None and e["pagina"] != pagina:
@@ -340,10 +244,8 @@ def _token_valor(itens, rotulo, padrao, margem=45, abre_lado=False,
         dx = e["x"] - x0
         dy = abs(e["y"] - y0)
         if dy <= margem + 25 and abs(dx) <= 60:
-            # mesma linha ou por debaixo, mesma columna
-            cand.append((dy + 1000, dx, e))
+            cand.append((dy + 1000, dx, e))     # mesma coluna, linha de baixo
         elif dy <= margem:
-            # mesma linha, ao lado (segundo "lado")
             if lado == "ambos":
                 ok = -300 <= dx <= 900
             elif lado == "esquerda":
@@ -356,7 +258,6 @@ def _token_valor(itens, rotulo, padrao, margem=45, abre_lado=False,
                              abs(t[2]["x"] - x0)))
     for _dy, _dx, e in cand:
         if e is rotulo:
-            # o proprio rotulo nunca e o valor dele (ex.: 'NOME/RAZÃO SOCIAL')
             continue
         ct = compacta(e["texto"])
         if any(ct.startswith(r) for r in ROTULOS_EXCLUIR):
@@ -380,11 +281,7 @@ def valor_ao_lado(itens, rotulo, padrao, margem=45, abre_lado=False,
 
 
 def _linha_de(e, itens, dy=8, gap_max=220):
-    """Texto dos tokens da MESMA linha de 'e' no segmento continuo (por x).
-
-    Corta quando o gap horizontal entre tokens excede 'gap_max' - assim
-    colunas vizinhas (ex.: CPF apos o nome) nao se misturam.
-    """
+    """Texto dos tokens da MESMA linha de 'e' no segmento continuo (por x)."""
     msm = [t for t in itens
            if t["pagina"] == e["pagina"] and abs(t["y"] - e["y"]) <= dy]
     msm.sort(key=lambda t: t["x"])
@@ -404,11 +301,7 @@ def _linha_de(e, itens, dy=8, gap_max=220):
 
 def pegar_texto_linha(itens, rotulos, padrao, margem=45, y_min=0, y_max=1e18,
                       pagina=None, lado="direita", dy=8, gap_max=220):
-    """Rotulo -> token-valor -> texto da linha inteira (rotulos em N tokens).
-
-    Usado para campos compostos por varios tokens no PDF texto-embebido
-    (nome do destinatario, endereco, razao social do emitente).
-    """
+    """Rotulo -> token-valor -> texto da linha inteira (rotulos em N tokens)."""
     rot = achar_rotulo(itens, rotulos, y_min, y_max, pagina)
     if not rot:
         return None
@@ -425,6 +318,7 @@ def pegar_texto_linha(itens, rotulos, padrao, margem=45, y_min=0, y_max=1e18,
 
 def pegar_valor(itens, rotulos, padrao, margem=45, y_min=0, y_max=1e18,
                 pagina=None, lado="direita"):
+    """Rotulo -> valor (token ao lado/abaixo)."""
     e = achar_rotulo(itens, rotulos, y_min, y_max, pagina)
     if not e:
         return None
@@ -436,23 +330,10 @@ def pegar_valor_peso(itens, rotulos, padrao, margem=60, y_min=None,
                      y_max=None, pagina=None, dy_abaixo=140, dx_coluna=220):
     """Peso no bloco VOLUMES TRANSPORTADOS: prioriza a COLUNA do rotulo.
 
-    Nesse bloco do DANFE os rotulos ficam numa fila (QUANTIDADE, ESPECIE,
-    MARCA, NUMERACAO, PESO BRUTO, PESO LIQUIDO) e cada valor e impresso na
-    fila de BAIXO, alinhado com o proprio rotulo - as vezes deslocado ~120px
-    (nos DANFEs deste lote o '0' do peso bruto sai ~118px a esquerda do
-    rotulo e o peso liquido ~50px a direita).
-
-    O criterio generico de valor_ao_lado (|dx| + 20*|dy|) dava prioridade a
-    um numero da fila de CIMA que fica perto do rotulo - tipicamente a
-    inscricao estadual da transportadora ('254783430', '133601609', ~35px
-    ACIMA e ~60px a direita do rotulo) - e o peso real acabava descartado
-    por cair fora da faixa plausivel (0..10.000.000), deixando o campo
-    vazio (caso da nota 8649.pdf).
-
-    Aqui a coluna manda: primeiro um numero ABAIXO do rotulo com
-    |dx| <= dx_coluna (vence o de menor |dx|); na ausencia dele vale o
-    criterio generico, preservando os layouts em que o valor e impresso ao
-    lado do rotulo, na mesma fila.
+    Nesse bloco os rotulos ficam numa fila e cada valor e impresso na fila de
+    BAIXO, alinhado com o proprio rotulo (as vezes deslocado ~120px). O
+    criterio generico poderia escolher um numero da fila de CIMA (tipicamente a
+    inscricao estadual da transportadora) - por isso a coluna manda.
     """
     rot = achar_rotulo(itens, rotulos, y_min or 0, y_max or 1e18, pagina)
     if not rot:
@@ -483,621 +364,30 @@ def pegar_valor_peso(itens, rotulos, padrao, margem=60, y_min=None,
         e = abaixo[0][2]
         m = re.search(padrao, e["texto"])
         valor = (m.group(1) if m.lastindex else m.group(0)).strip()
-        log.info("peso: rotulo %r (x=%.0f y=%.0f) -> valor da coluna de baixo "
-                 "%r (dx=%.0f dy=%.0f)", rot["texto"], x0, y0, valor,
+        log.info("peso: rotulo %r (x=%.0f y=%.0f) -> coluna de baixo %r "
+                 "(dx=%.0f dy=%.0f)", rot["texto"], x0, y0, valor,
                  e["x"] - x0, e["y"] - y0)
         return valor
-    # sem numero alinhado abaixo do rotulo: criterio generico (mesma fila)
-    return valor_ao_lado(itens, rot, padrao, margem, y_min=y_min,
+    # plano B: mesma fila do rotulo - mas NUNCA um numero impresso ACIMA dele
+    # (nesse bloco, acima dos rotulos fica a inscricao estadual do
+    # transportador, que nao e peso)
+    abaixo_ou_mesma = [e for e in itens if e["y"] >= rot["y"] - 4.0]
+    return valor_ao_lado(abaixo_ou_mesma, rot, padrao, margem, y_min=y_min,
                          y_max=y_max, pagina=pagina, lado="ambos")
 
 
-def _janela_valida(digitos, limite=44):
-    """Busca uma janela de 44 digitos com DV valido dentro de 'digitos'."""
-    for i in range(len(digitos) - limite + 1):
-        k = digitos[i:i + limite]
-        if validar_chave(k):
-            return k
-    return None
-
-
 # ---------------------------------------------------------------------------
-# Classificacao de tokens de produto (independente de cabecalho) e reparo de
-# chave - cobre varios layouts/emissores de DANFE e erros tipicos de OCR.
+# Volume em litros (combustiveis nao passam por balanca;  litros != peso)
 # ---------------------------------------------------------------------------
 
-UNIDADES = {
-    "TON", "TONS", "TN", "KG", "KGL", "KGS", "KGSC", "UN", "UND", "UNID",
-    "UNI", "PC", "PCS", "L", "LT", "M", "M2", "M3", "SC", "CX", "GL", "BAG",
-    "BIGBAG", "DZ", "FD", "BB", "DOSE", "HA", "ML", "T", "MIL", "G",
-}
-
-# unidade de VOLUME (litros): quando a nota nao traz "PESO LIQUIDO" - caso
-# tipico dos combustiveis (gasolina, diesel, ARLA), que nao passam por
-# balanca - o volume total em litros passa a ocupar a MESMA coluna
-# "peso_liquido" (sem criar uma coluna nova de volume).
-UNIDADES_VOLUME = {"L", "LT", "LTS", "LTR", "LITRO", "LITROS"}
-# so estas variantes contam na varredura crua de tokens do OCR: exige-se uma
-# unidade com 2+ letras para nao transformar um "L" solto de OCR em volume.
-_ROTULOS_VOLUME = {"LT", "LTS", "LTR", "LITRO", "LITROS"}
-
-RX_NCM = re.compile(r"^\d{8}$")
-RX_CFOP = re.compile(r"^[1-7]\d{3}$")
-RX_ORIGEM = re.compile(r"^\d{1,3}/\d{1,2}$")
-RX_CST = re.compile(r"^\d{2,3}$")
-RX_CODIGO = re.compile(r"^[A-Za-z]{1,4}\d{2,8}$")
 RX_NUM_OCR = re.compile(r"^\d[\d.,]*$")
-
-# mapa de confusoes tipicas de OCR dentro de codigos alfanumericos
-_OCR_DIG = str.maketrans({"O": "0", "o": "0", "I": "1", "i": "1", "l": "1",
-                          "S": "5", "s": "5", "B": "8", "Z": "2", "G": "6"})
-
-# marcadores que encerram a descricao do produto (lixo de OCR/secoes)
-_CORTES_DESCRICAO = (
-    "obs", "origem", "icms", "inscricao", "calculodo", "informacoes",
-    "reservado", "dadosadicionais", "valortotal", "base", "lote",
-    "b.c", "bc.", "reg.min", "regmapa", "aplicacao", "viasolo",
-)
-
-
-def corrigir_codigo(texto):
-    """Corrige confusoes de OCR em codigos ('PO15'/'POIS' -> 'P015')."""
-    if not isinstance(texto, str):
-        return texto
-    t = texto.strip()
-    if RX_CODIGO.match(t):
-        return t
-    if not re.fullmatch(r"[A-Za-z0-9]{2,12}", t):
-        return t
-    cand = t.translate(_OCR_DIG)
-    if cand != t and RX_CODIGO.match(cand):
-        return cand
-    return t
-
-
-def quebrar_token(texto):
-    """Separa um token que o OCR juntou ('31042090|020|5102TN')."""
-    t = str(texto).strip()
-    if not t:
-        return []
-    blocos = t.split("|") if "|" in t else [t]
-    partes = []
-    for b in blocos:
-        b = b.strip()
-        if not b:
-            continue
-        m = re.fullmatch(r"(\d{4,8})([A-Za-z]{1,5})", b)
-        if m:
-            partes.extend([m.group(1), m.group(2)])
-            continue
-        m = re.fullmatch(r"([A-Za-z]{1,5})(\d{4,8})", b)
-        if m:
-            partes.extend([m.group(1), m.group(2)])
-            continue
-        # NCM + origem/CST + CFOP + unidade colados ("310420900205102TN")
-        m = re.fullmatch(r"(\d{8})(\d{1,3})(\d{4})([A-Za-z]{1,5})", b)
-        if m:
-            partes.extend([m.group(1), m.group(2), m.group(3), m.group(4)])
-            continue
-        partes.append(b)
-    return partes
-
-
-def campo_por_padrao(token):
-    """Deduz a que coluna pertence um token (sem usar o cabecalho)."""
-    t = str(token).strip()
-    up = t.upper()
-    if RX_NCM.match(t):
-        return "ncm"
-    if RX_CFOP.match(t):
-        return "cfop"
-    if RX_ORIGEM.match(t):
-        return "origem_cst"
-    if up in UNIDADES:
-        return "unidade"
-    if RX_CODIGO.match(t):
-        return "codigo"
-    if RX_CST.match(t):
-        return "origem_cst"
-    return None
-
-
-def limpar_descricao(texto):
-    """Remove lixo de OCR/secoes que o OCR anexou a descricao do produto."""
-    if not isinstance(texto, str):
-        return texto
-    t = re.sub(r"\s+", " ", texto).strip()
-    baixo = t.lower()
-    corte = len(t)
-    for marca in _CORTES_DESCRICAO:
-        i = baixo.find(marca)
-        if 0 <= i < corte:
-            corte = i
-    t = t[:corte].strip(" .,;:-")
-    return t or None
-
-
-def realinhar_produto(prod):
-    """Separa celulas que o OCR juntou e preenche campos que ficaram vazios.
-
-    Casos observados: origem_cst='6/20 5102 TON' (CFOP+unidade colados),
-    unidade='5102 TON', codigo='P015 DADOSADICIONAIS'.
-    """
-    if not isinstance(prod, dict):
-        return prod
-    sobra = []
-
-    # 1) campos de texto: mantem o token que casa com o padrao do campo
-    for campo, rx in (("codigo", RX_CODIGO), ("ncm", RX_NCM),
-                      ("cfop", RX_CFOP), ("origem_cst", RX_ORIGEM)):
-        bruto = prod.get(campo)
-        if bruto in (None, ""):
-            continue
-        toks = []
-        for parte in quebrar_token(bruto):
-            toks.extend(parte.split())
-        # token escolhido no texto original (antes de corrigir confusoes OCR)
-        escolhido = next((t for t in toks if rx.match(t)), None)
-        valor = escolhido
-        if campo == "codigo":
-            valor = corrigir_codigo(escolhido) if escolhido else None
-            if not (valor and RX_CODIGO.match(valor)) and toks:
-                cand = corrigir_codigo(toks[0])
-                if RX_CODIGO.match(cand):
-                    escolhido, valor = toks[0], cand
-        if valor is not None and rx.match(valor):
-            prod[campo] = valor
-            resto = list(toks)
-            if escolhido in resto:
-                resto.remove(escolhido)
-            sobra.extend(resto)
-        else:
-            prod[campo] = None
-            sobra.extend(toks)
-
-    # 2) unidade: aceita apenas unidades conhecidas
-    bruto = prod.get("unidade")
-    if bruto not in (None, ""):
-        toks = []
-        for parte in quebrar_token(bruto):
-            toks.extend(parte.split())
-        bom = next((t for t in toks if t.upper() in UNIDADES), None)
-        prod["unidade"] = bom.upper() if bom else None
-        if bom:
-            toks.remove(bom)
-        sobra.extend(toks)
-
-    # 3) redistribui a sobra para os campos que ficaram vazios
-    for t in sobra:
-        campo = campo_por_padrao(t)
-        if campo and prod.get(campo) in (None, ""):
-            prod[campo] = corrigir_codigo(t) if campo == "codigo" else t
-
-    # 4) quantidade + valor unitario que ficaram no MESMO campo
-    for campo in ("quantidade", "valor_unitario"):
-        bruto = prod.get(campo)
-        if not isinstance(bruto, str):
-            continue
-        toks = [p for p in re.split(r"\s+", bruto.strip()) if p]
-        if len(toks) < 2:
-            continue
-        nums = [normalizar_numero(t) for t in toks]
-        nums = [n for n in nums if n is not None]
-        if len(nums) >= 2:
-            nums.sort()
-            prod["quantidade"] = nums[0]
-            prod["valor_unitario"] = nums[-1]
-
-    prod["descricao"] = limpar_descricao(prod.get("descricao"))
-    return prod
-
-
-def _produto_suspeito(prod):
-    """True quando o OCR juntou varias celulas num unico campo do produto.
-
-    Sinal tipico de que a extracao guiada pelo cabecalho (ou o realinhamento)
-    nao conseguiu separar colunas - nesse caso a extracao por conteudo e
-    preferivel.
-    """
-    if not isinstance(prod, dict):
-        return True
-    for campo in ("codigo", "quantidade", "unidade", "valor_unitario",
-                  "valor_total", "aliquota", "origem_cst", "cfop",
-                  "bc_icms", "valor_icms", "valor_ipi", "desconto"):
-        v = prod.get(campo)
-        if isinstance(v, str) and " " in v.strip():
-            return True
-    cod = prod.get("codigo")
-    if isinstance(cod, str) and len(cod) > 15:
-        return True
-    und = prod.get("unidade")
-    if isinstance(und, str) and len(und) > 5:
-        return True
-    return False
-
-
-def _produto_ruim(prod):
-    """True quando o produto extraido pelo cabecalho deve ceder ao fallback.
-
-    Alem das celulas coladas (_produto_suspeito), considera 'ruim' quando a
-    quantidade ou o valor total nao podem sequer ser convertidos em numero.
-    """
-    if _produto_suspeito(prod):
-        return True
-    for campo in ("quantidade", "valor_total"):
-        v = prod.get(campo)
-        if isinstance(v, (int, float)):
-            continue
-        if not isinstance(v, str) or normalizar_numero(v) is None:
-            return True
-    return False
-
-
-def _dv_chave(base43):
-    soma = 0
-    peso = 2
-    for d in reversed(base43):
-        soma += int(d) * peso
-        peso = peso + 1 if peso < 9 else 2
-    dv = 11 - (soma % 11)
-    return "0" if dv >= 10 else str(dv)
-
-
-def _cnpjs_do_texto(itens):
-    achados = []
-    for e in itens:
-        for m in re.finditer(REG_CNPJ, e["texto"]):
-            d = re.sub(r"\D", "", m.group(0))
-            if len(d) == 14 and d not in achados:
-                achados.append(d)
-    return achados
-
-
-def _reparar_ou_reconstruir(digitos, cnpjs):
-    """Recupera uma chave valida a partir de um trecho com erro de OCR.
-
-    1) procura uma janela de 44 digitos cujo DV passe apos corrigir 1 digito;
-    2) se o trecho estiver deslocado (digito a mais/a menos), remonta a chave
-       usando o CNPJ do emitente, a serie e o numero que ja aparecem nela.
-    """
-    if not digitos:
-        return None
-    for i in range(len(digitos) - 43):
-        janela = digitos[i:i + 44]
-        for j in range(44):
-            for d in "0123456789":
-                if d == janela[j]:
-                    continue
-                cand = janela[:j] + d + janela[j + 1:]
-                if not validar_chave(cand):
-                    continue
-                if cnpjs and cand[6:20] not in cnpjs:
-                    continue
-                return cand
-    for cnpj in cnpjs:
-        ini = 0
-        while True:
-            i = digitos.find(cnpj, ini)
-            if i < 0:
-                break
-            ini = i + 1
-            if i < 6:
-                continue
-            resto = digitos[i + 14:]
-            if len(resto) < 23 or resto[:2] != "55":
-                continue
-            base = digitos[i - 6:i] + cnpj + resto[:23]
-            if len(base) == 43 and base.isdigit():
-                return base + _dv_chave(base)
-    return None
-
-
-def extrair_chave_acesso(itens):
-    """Localiza a chave de acesso (44 digitos) junto ao rotulo CHAVE DE ACESSO.
-
-    Procura um token com "CHAVE" (variante OCR) e une os digitos das filas
-    proximas. Como padrao se exige uma janela de 44 digitos com DV valido
-    nessa zona. Somente como ultimo recurso varre fila por fila (nunca une
-    digitos de filas distintas, para evitar chaves falsas).
-    """
-    rotulos_achados = []
-    for e in itens:
-        ct = compacta(e["texto"])
-        if "chavedeacesso" in ct or "chavedacesso" in ct or ct.startswith("chav"):
-            rotulos_achados.append(e)
-
-    cnpjs = _cnpjs_do_texto(itens)
-
-    # 1) junto ao rotulo (mesma fila e filas adjacentes)
-    for e in rotulos_achados:
-        vizinhos = [t for t in itens
-                    if abs(t["y"] - e["y"]) <= 50 and abs(t["x"] - e["x"]) <= 850]
-        dig = "".join(re.findall(r"\d", "".join(t["texto"] for t in vizinhos)))
-        janela = _janela_valida(dig)
-        if janela:
-            return janela, True
-        # 1b) DV invalido por erro de OCR: corrige 1 digito ou remonta a chave
-        # usando o CNPJ do emitente (a chave contem esse CNPJ nos digitos 7..20)
-        reparada = _reparar_ou_reconstruir(dig, cnpjs)
-        if reparada:
-            log.info("chave: recuperada por reparo de DV/CNPJ -> %s", reparada)
-            return reparada, True
-
-    # 2) plano B: fila por fila
-    if not rotulos_achados:
-        filas = []
-        for t in sorted(itens, key=lambda t: (t["y"], t["x"])):
-            agreg = False
-            for f in filas:
-                if abs(f[0]["y"] - t["y"]) <= 12:
-                    f.append(t)
-                    agreg = True
-                    break
-            if not agreg:
-                filas.append([t])
-        for f in filas:
-            f.sort(key=lambda t: t["x"])
-        for f in filas:
-            dig = "".join(re.findall(r"\d", "".join(t["texto"] for t in f)))
-            janela = _janela_valida(dig)
-            if janela:
-                return janela, True
-
-    # 3) rotulo presente sem chave valida -> devolve a secuencia como invalida
-    for e in rotulos_achados:
-        vizinhos = [t for t in itens
-                    if abs(t["y"] - e["y"]) <= 50 and abs(t["x"] - e["x"]) <= 850]
-        dig = "".join(re.findall(r"\d", "".join(t["texto"] for t in vizinhos)))
-        reparada = _reparar_ou_reconstruir(dig, cnpjs)
-        if reparada:
-            log.info("chave: recuperada (DV invalido) -> %s", reparada)
-            return reparada, True
-        for i in range(len(dig) - 43):
-            k = dig[i:i + 44]
-            if len(k) == 44 and not validar_chave(k):
-                return k, False
-    return None, False
-
-
-def extrair_produtos(itens, y_ini, y_fim, pagina):
-    """Tabela de produtos entre DADOS DO PRODUTO e DADOS ADICIONAIS."""
-    regiao = [e for e in itens
-              if y_ini <= e["y"] <= y_fim and e["pagina"] == pagina]
-    if not regiao:
-        return []
-
-    # agrupa por linha (tolerancia do dobre de linha a 300dpi)
-    linhas = []
-    for e in sorted(regiao, key=lambda t: (t["y"], t["x"])):
-        encaixado = False
-        for l in linhas:
-            if abs(l[0]["y"] - e["y"]) <= 28:
-                l.append(e)
-                encaixado = True
-                break
-        if not encaixado:
-            linhas.append([e])
-    for l in linhas:
-        l.sort(key=lambda t: t["x"])
-    linhas.sort(key=lambda l: l[0]["y"])
-
-    # linha do cabecalho da tabela (com fallbacks p/ variantes de DANFE/OCR)
-    # 'CODIGO' ou 'CODPRODUTO' (o OCR costuma ler assim em DANFEs de calcario)
-    def _sem_ac(txt):
-        # remove acentos/maiusculas: 'CÓDIGO' -> 'CODIGO', 'DESCRIÇÃO' -> ...
-        return normaliza(txt).upper()
-
-    def _tem_codigo(txt):
-        # variantes de OCR/emissor para 'CODIGO' / 'CODPRODUTO'
-        for frag in ("CODIGO", "CODPRODUTO", "CODPROD", "CODIGOPRODUTO",
-                     "COD PROD", "CDIGO", "COOIGO", "CODIGOPROD",
-                     "CODIGO DO PRODUTO", "CODPRODUTO/SERVICO"):
-            if frag in txt:
-                return True
-        return False
-
-    cab = None
-    cab_crit = None
-    for l in linhas:
-        txt = _sem_ac(" ".join(e["texto"] for e in l))
-        if _tem_codigo(txt) and "CFOP" in txt and "VLR UNIT" in txt.replace("VLRUNIT", "VLR UNIT"):
-            cab, cab_crit = l, "1. CODIGO+CFOP+VLR UNIT"
-            break
-    if cab is None:
-        for l in linhas:
-            txt = _sem_ac(" ".join(e["texto"] for e in l))
-            if _tem_codigo(txt) and "CFOP" in txt:
-                cab, cab_crit = l, "2. CODIGO+CFOP"
-                break
-    if cab is None:
-        # alguns emissores nao imprimem a coluna CFOP no cabecalho; outros PDFs
-        # tem o cabecalho espalhado por varias linhas pelo OCR. O que nunca
-        # falta e CODIGO + DESCRICAO (ou so CODIGO) na tabela de produtos.
-        for l in linhas:
-            txt = _sem_ac(" ".join(e["texto"] for e in l))
-            if _tem_codigo(txt) and ("DESCRICAO" in txt or "DESCRIPCION" in txt):
-                cab, cab_crit = l, "3. CODIGO+DESCRICAO (sem CFOP no cab)"
-                break
-    if cab is None:
-        for l in linhas:
-            txt = _sem_ac(" ".join(e["texto"] for e in l))
-            if _tem_codigo(txt):
-                cab, cab_crit = l, "4. CODIGO somente (fallback final)"
-                break
-    if cab is None:
-        log.warning("produtos: cabecalho da tabela NAO encontrado "
-                    "(regiao y=%.0f..%.0f p%s, itens=%d)",
-                    y_ini, y_fim, pagina, len(regiao))
-        return []
-    log.info("produtos: cabecalho detectado pelo criterio '%s'", cab_crit)
-
-    NOMES = {
-        "codigo": "codigo", "codproduto": "codigo",
-        "descricao do produto": "descricao",
-        "descricao do": "descricao",
-        "descricao": "descricao",
-        "ncmsh": "ncm", "ncm": "ncm", "nomsi": "ncm",
-        "orig/cst": "origem_cst", "origicst": "origem_cst", "cst": "origem_cst",
-        "cfop": "cfop",
-        "unid": "unidade", "unidade": "unidade", "unti": "unidade",
-        "qtde": "quantidade", "otde": "quantidade", "qtdb": "quantidade",
-        "quant": "quantidade",
-        "vlr unit": "valor_unitario", "vlrunit": "valor_unitario",
-        "vlrunt": "valor_unitario", "valorunitario": "valor_unitario",
-        "vr": "valor_unitario", "unit": "valor_unitario",
-        "desc": "desconto", "desu": "desconto",
-        "vlr total": "valor_total", "vlrtotal": "valor_total",
-        "valortotal": "valor_total", "valor": "valor_total",
-        "bc icms": "bc_icms", "basecalc": "bc_icms",
-        "vlr icms": "valor_icms", "vlricms": "valor_icms",
-        "valoricms": "valor_icms", "gcicms": "valor_icms",
-        "vlr ipi": "valor_ipi", "vlripi": "valor_ipi", "vlrtpi": "valor_ipi",
-        "valoripi": "valor_ipi",
-        "aliquot": "aliquota", "aliouota": "aliquota", "alicuota": "aliquota",
-        # variantes OCR / layouts alternativos (calcario, KCL, etc.)
-        "codproduto": "codigo", "codprod": "codigo",
-        "codigoproduto": "codigo", "codigodoproduto": "codigo",
-        "und": "unidade", "unds": "unidade",
-        "qtd": "quantidade", "qde": "quantidade", "qt": "quantidade",
-        "quantidade": "quantidade",
-        "descricaodoproduto": "descricao", "descricaoproduto": "descricao",
-        "descricaodosprodutos": "descricao",
-        "ncm sh": "ncm", "ncmsh": "ncm",
-        "orig cst": "origem_cst", "origem": "origem_cst",
-    }
-    # Coleta as colunas de TODA a regiao (nao so da linha do cabecalho):
-    # o OCR as vezes espalha o cabecalho por varias linhas entrelacadas com a
-    # primeira linha de dados. Tokens de dados reais (numeros, nomes) nao
-    # casam com estes rotulos, entao nao ha risco de pegar valor como coluna.
-    colunas = []
-    titulos = set()   # objetos que sao rotulos de coluna (nunca valores)
-    nomes_vistos = set()
-    for e in sorted(regiao, key=lambda t: (t["y"], t["x"])):
-        ct = compacta(e["texto"])
-        # um rotulo de coluna nao tem digitos: com isso, textos como
-        # 'Lote:IMP197022-Qtde:37' nao viram uma coluna 'quantidade' fantasma
-        if any(c.isdigit() for c in ct):
-            continue
-        for k, v in NOMES.items():
-            if k and compacta(k) in ct:
-                if v not in nomes_vistos:
-                    colunas.append({"x": e["x"], "nome": v})
-                    nomes_vistos.add(v)
-                titulos.add(id(e))
-                break
-
-    def coluna_para(cx):
-        melhor = None
-        for c in colunas:
-            dist = abs(cx - c["x"])
-            if melhor is None or dist < melhor[0]:
-                melhor = (dist, c)
-        return melhor[1]["nome"] if melhor and melhor[0] <= 320 else None
-
-    log.info("produtos: colunas mapeadas (%d): %s", len(colunas),
-             [c["nome"] for c in colunas])
-
-    produtos = []
-    atual = None
-    notas_vistas = False
-    for l in linhas:
-        if l is cab:
-            continue
-        linha = {}
-        for e in l:
-            if id(e) in titulos:
-                continue  # rotulo de coluna, nao e valor
-            nome = coluna_para(e["x"])
-            if nome:
-                linha.setdefault(nome, []).append(e["texto"])
-        celulas = {k: " ".join(v) for k, v in linha.items()}
-        # inicio de produto: CODIGO + DESCRICAO juntos. Em layouts/OCR que
-        # separam o codigo em outra banda de y (ex.: calcario), abre-se tambem
-        # com DESCRICAO + QUANTIDADE, mas SEMPRE que ainda nao haja um produto
-        # em construcao - senao a continuacao do nome ('Granulado' em nota de 2
-        # linhas) viraria um segundo produto fantasma.
-        eh_dado = (
-            ("codigo" in celulas and "descricao" in celulas)
-            or (atual is None
-                and "descricao" in celulas and "quantidade" in celulas)
-        )
-        if eh_dado:
-            if atual is not None:
-                produtos.append(atual)
-            atual = celulas
-            notas_vistas = False
-            log.debug("produtos: novo item -> %s",
-                      {k: v for k, v in celulas.items()})
-        elif atual is not None:
-            if not notas_vistas:
-                es_nota = any(k == "descricao" and v.lower().startswith("obs:")
-                              for k, v in celulas.items())
-                if es_nota:
-                    notas_vistas = True
-                    log.debug("produtos: linha de 'obs' vista; valores "
-                              "nao-descricao aproveitados -> %s",
-                              {k: v for k, v in celulas.items()
-                               if k != "descricao"})
-                    # a obs nao entra na descricao, mas pode estar na MESMA
-                    # linha que valores numericos (OCR agrupou tudo) - entao
-                    # aproveitamos apenas as demais colunas da linha
-                    for k, v in celulas.items():
-                        if k == "descricao":
-                            continue
-                        atual[k] = (atual.get(k, "") + " " + v).strip()
-                else:
-                    for k, v in celulas.items():
-                        atual[k] = (atual.get(k, "") + " " + v).strip()
-            else:
-                log.debug("produtos: linha descartada apos obs -> %s",
-                          {k: v for k, v in celulas.items()})
-    if atual is not None:
-        produtos.append(atual)
-
-    # ---- realinhamento de celulas que o OCR juntou ----
-    produtos = [realinhar_produto(p) for p in produtos]
-
-    # ---- rastreio do resultado ----
-    log.info("produtos: %d item(ns) extraido(s)", len(produtos))
-    for i, p in enumerate(produtos, 1):
-        desc = str(p.get("descricao") or "").strip()
-        if not desc:
-            log.warning("produtos: item %d SEM DESCRICAO "
-                        "(codigo=%r qtde=%r)", i, p.get("codigo"),
-                        p.get("quantidade"))
-        else:
-            log.info("produtos: item %d codigo=%r descricao=%r "
-                     "ncm=%r und=%r qtde=%r vlr_unit=%r vlr_total=%r",
-                     i, p.get("codigo"), desc[:90], p.get("ncm"),
-                     p.get("unidade"), p.get("quantidade"),
-                     p.get("valor_unitario"), p.get("valor_total"))
-    return produtos
-
-
-# rotulos de coluna (compactos) que nunca sao valores de produto
-_ROTULOS_COLUNA = (
-    "codigo", "codproduto", "codprod", "descricao", "produto", "ncm", "ncmsh",
-    "origem", "cst", "cfop", "unidade", "unid", "und", "quantidade", "qtde",
-    "qtd", "vlr", "valor", "unit", "total", "icms", "ipi", "aliquota",
-    "desconto", "base", "vtrib", "vlrunt", "vlrtotal", "quant",
-    # variantes com erros tipicos de OCR em cabecalhos de tabela
-    "discrica", "descr", "servh", "servic", "odprod", "oprod", "dosprodutos",
-    "doproduto",
-)
-
-
-def _decimais(token):
-    """Numero de digitos apos o ultimo separador do token OCR."""
-    return len(re.split(r"[.,]", token)[-1])
+# so estas variantes contam na varredura crua de tokens: exige-se unidade com
+# 2+ letras para nao transformar um "L" solto de OCR em volume
+_ROTULOS_VOLUME = {"LT", "LTS", "LTR", "LITRO", "LITROS"}
 
 
 def _valores_num(token):
-    """Interpretacoes plausiveis de um token numerico do OCR.
-
-    '48.000'/'48,000' pode ser 48000 (milhar) ou 48.0 (3 decimais): devolve as
-    duas para que a relacao valor_total = quantidade * valor_unitario escolha
-    a correta. Tokens com mais de um separador tem interpretacao unica.
-    """
+    """Interpretacoes plausiveis de um token numerico do OCR."""
     vals = []
     v = normalizar_numero(token)
     if v is not None:
@@ -1107,7 +397,6 @@ def _valores_num(token):
         alt = float(f"{m.group(1)}.{m.group(2)}")
         if alt not in vals:
             vals.append(alt)
-    # ultimo grupo com 1 digito: OCR dropou o ultimo decimal ("11.342.4")
     m2 = re.fullmatch(r"(\d{1,3}(?:[.,]\d{3})*)[.,](\d)", token)
     if m2:
         alt = normalizar_numero(f"{m2.group(1)}.{m2.group(2)}0")
@@ -1117,12 +406,7 @@ def _valores_num(token):
 
 
 def _candidatos_numero(valor):
-    """Leituras plausiveis de um valor (token OCR cru ou numero ja normalizado).
-
-    '963,899' e ambiguo: pode ser 963,899 (3 decimais - tipico de quantidade em
-    litros) ou 963899 (milhar). Devolve as duas para que o desempate seja feito
-    pela relacao quantidade * valor_unitario = valor_total.
-    """
+    """Leituras plausiveis de um valor (token OCR cru ou numero normalizado)."""
     if valor is None or isinstance(valor, bool):
         return []
     if isinstance(valor, (int, float)):
@@ -1133,12 +417,7 @@ def _candidatos_numero(valor):
 
 
 def _litros_do_produto(prod):
-    """Volume (litros) de UM produto medido em unidade de volume; None se nao.
-
-    Para quantidade ambigua ('963,899') usa valor_unitario e valor_total para
-    escolher a leitura cujo produto bate com o total; sem essa pista fica com a
-    menor leitura (o volume de uma carga cabe em milhares, nao em milhoes).
-    """
+    """Volume (litros) de UM produto medido em unidade de volume; None se nao."""
     if not isinstance(prod, dict):
         return None
     und = prod.get("unidade")
@@ -1170,14 +449,7 @@ def _litros_por_produtos(produtos):
 
 
 def _litros_por_itens(itens):
-    """Plano B: soma volumes em litros varrendo os tokens crus do OCR.
-
-    Usado quando a tabela de produtos nao pode ser lida (ex.: cabecalho com
-    "COD." que nao casa com o criterio do cabecalho). Para cada token que e
-    EXATAMENTE uma unidade de volume ('LT', 'LITROS', ...) pega o numero
-    imediatamente a direita na MESMA linha (coluna QUANTIDADE do DANFE) e exige
-    casa decimal - assim nao confunde com codigos/CFOP/NCM vizinhos.
-    """
+    """Plano B: soma volumes em litros varrendo os tokens crus do OCR."""
     if not itens:
         return None
     total = 0.0
@@ -1210,10 +482,8 @@ def _litros_por_itens(itens):
 def completar_volume_litros(info, itens):
     """Calcula o VOLUME total em litros e guarda em 'volume_litros'.
 
-    Independe de 'peso_liquido': notas de combustivel (gasolina, diesel,
-    ARLA) nao passam por balanca - o rotulo PESO LIQUIDO fica vazio (ou com
-    lixo de OCR) - mas a QUANTIDADE em litros e confiavel. O resultado fica
-    numa coluna propria ('volume_litros'), sem misturar litros com peso.
+    Notas de combustivel nao passam por balanca; o volume fica em coluna
+    propria (nunca misturado com peso).
     """
     litros = _litros_por_produtos(info.get("produtos"))
     if litros is None:
@@ -1223,265 +493,93 @@ def completar_volume_litros(info, itens):
         log.info("volume total em litros: %.4f", litros)
 
 
-def _produto_de_pares(pares):
-    """Monta um produto a partir de tokens (x, texto) sem usar cabecalho."""
-    prod = {}
-    numeros = []
-    letras = []
-    for x, txt in sorted(pares):
-        for part in quebrar_token(txt):
-            campo = campo_por_padrao(part)
-            if campo and prod.get(campo) in (None, ""):
-                prod[campo] = (corrigir_codigo(part)
-                               if campo == "codigo" else part)
-                continue
-            if (RX_NUM_OCR.match(part) and "." not in part and "," not in part
-                    and len(part) >= 6 and prod.get("codigo") in (None, "")):
-                prod["codigo"] = part
-                continue
-            # aceita tambem tokens com ate 2 letras OCR coladas na cauda
-            # ("11.342.4d", "47,2600s"), mas so se parecerem valor monetario
-            mnum = re.fullmatch(r"(\d[\d.,]*)[A-Za-z]{0,2}", part)
-            numerico = bool(mnum) and (
-                "." in mnum.group(1) or "," in mnum.group(1)
-                or len(mnum.group(1)) <= 6)
-            vals = _valores_num(mnum.group(1)) if numerico else []
-            if vals:
-                numeros.append((x, part, vals))
-            elif any(c.isalpha() for c in part):
-                letras.append((x, part))
-    if letras:
-        prod["descricao"] = " ".join(t for _, t in sorted(letras))
-    _atribuir_numeros(prod, numeros)
-    return prod
+# ---------------------------------------------------------------------------
+# Campos da nota (Etapa E) - cada campo devolve valor + evidencia
+# ---------------------------------------------------------------------------
 
-
-def _atribuir_numeros(prod, numeros):
-    """Atribui quantidade/valor unitario/total usando t ~= quantidade * unit.
-
-    'numeros' e uma lista de (x, token, [valores_plausiveis]); a relacao
-    valor_total = quantidade * valor_unitario desempata interpretacoes
-    ambiguas do OCR (ex.: '48.000' -> 48.0 e nao 48000).
-    """
-    cand = []
-    for idx, (_x, tok, vals) in enumerate(numeros):
-        for v in vals:
-            cand.append((idx, v, _decimais(tok)))
-    n = len(cand)
-    melhor = None
-    for a in range(n):
-        ia, q, da = cand[a]
-        if q <= 0:
-            continue
-        for b in range(n):
-            ib, u, db = cand[b]
-            if ib == ia or u <= 0:
-                continue
-            alvo = q * u
-            for c in range(n):
-                ic, v, dc = cand[c]
-                if ic in (ia, ib) or v <= 0:
-                    continue
-                if abs(v - alvo) <= max(0.02, alvo * 0.002):
-                    score = da + db + dc
-                    if melhor is None or score > melhor[0]:
-                        melhor = (score, a, b, c)
-    if melhor:
-        _, a, b, c = melhor
-        prod["quantidade"] = cand[a][1]
-        prod["valor_unitario"] = cand[b][1]
-        prod["valor_total"] = cand[c][1]
-        usados = {cand[a][0], cand[b][0], cand[c][0]}
-    else:
-        usados = set()
-        simples = sorted((num[2][0], i) for i, num in enumerate(numeros)
-                         if num[2])
-        if simples:
-            q, i0 = simples[0]
-            prod["quantidade"] = q
-            usados.add(i0)
-            if len(simples) >= 2:
-                v, il = simples[-1]
-                prod["valor_total"] = v
-                usados.add(il)
-            if len(simples) >= 3:
-                u, im = simples[1]
-                prod["valor_unitario"] = u
-                usados.add(im)
-    resto = [num[2][0] for i, num in enumerate(numeros)
-             if i not in usados and num[2]]
-    for campo, v in zip(("bc_icms", "valor_icms", "valor_ipi"), resto):
-        if prod.get(campo) in (None, ""):
-            prod[campo] = v
-    return prod
-
-
-def extrair_produtos_conteudo(itens, y_ini, y_fim, pagina):
-    """Fallback: extrai produtos SEM depender do cabecalho da tabela.
-
-    Usado quando o cabecalho da tabela fica ilegivel no OCR (ex.: DANFEs do
-    emissor ADM/KCL). Classifica cada token por padrao e usa a relacao
-    valor_total ~= quantidade * valor_unitario para desambiguar os numeros.
-    """
-    regiao = [e for e in itens
-              if y_ini <= e["y"] <= y_fim and e["pagina"] == pagina]
-    if not regiao:
-        return []
-    linhas = []
-    for e in sorted(regiao, key=lambda t: (t["y"], t["x"])):
-        encaixado = False
-        for l in linhas:
-            if abs(l[0]["y"] - e["y"]) <= 28:
-                l.append(e)
-                encaixado = True
-                break
-        if not encaixado:
-            linhas.append([e])
-    for l in linhas:
-        l.sort(key=lambda t: t["x"])
-    linhas.sort(key=lambda l: l[0]["y"])
-
-    produtos = []
-    for l in linhas:
-        pares = []
-        textos = []
-        for e in l:
-            ct = compacta(e["texto"])
-            if not ct:
-                continue
-            if not any(c.isdigit() for c in ct) and \
-                    any(k in ct for k in _ROTULOS_COLUNA):
-                continue  # rotulo de coluna
-            pares.append((e["x"], e["texto"]))
-            textos.append(e["texto"])
-        if not pares:
-            continue
-        n_nums = sum(1 for _, t in pares
-                     if re.search(r"\d", t) and re.search(r"[.,]\d", t))
-        tem_ncm = any(RX_NCM.match(p) for _, t in pares
-                      for p in quebrar_token(t))
-        if n_nums >= 2 or tem_ncm:
-            produtos.append(_produto_de_pares(pares))
-        elif produtos:
-            extra = " ".join(t for t in textos if any(c.isalpha() for c in t))
-            if extra:
-                atual = produtos[-1]
-                atual["descricao"] = ((atual.get("descricao") or "") + " "
-                                      + extra).strip()
-    for p in produtos:
-        realinhar_produto(p)
-    return produtos
-
-
-def extrair_infos(itens, arquivo_rel):
-    """Construi um dict completo com os dados da nota."""
-    chave, chave_valida = extrair_chave_acesso(itens)
-    paginas = sorted({e["pagina"] for e in itens})
-    modelo = "desconhecido"
-    if any("danfe" in compacta(e["texto"]) for e in itens):
-        modelo = "NF-e (DANFE)"
-    elif any("nfe" in compacta(e["texto"]) for e in itens):
-        modelo = "NF-e"
-
-    compacto_total = "".join(compacta(e["texto"]) for e in itens)
-
-    info = {
-        "arquivo": arquivo_rel.replace("\\", "/"),
-        "paginas": len(paginas),
-        "chave_de_acesso": chave,
-        "chave_valida": chave_valida,
-        "modelo": modelo,
-    }
-
-    # ---- numero de nota ----
-    numero = None
+def cnpjs_do_texto(itens):
+    """Todos os CNPJ (14 digitos) e CPF (11) do documento, sem repeticao."""
+    achados = []
     for e in itens:
-        if re.fullmatch(r"[Nn][°ºoO0]?\.?|no\.?", e["texto"].strip()) and \
-                len(e["texto"].strip()) <= 3:
-            v = valor_ao_lado(itens, e, r"(\d{3,12})")
+        for m in re.finditer(REG_CNPJ + "|" + REG_CPF, str(e.get("texto") or "")):
+            d = re.sub(r"\D", "", m.group(0))
+            if d and d not in achados:
+                achados.append(d)
+    return achados
+
+
+def uf_do_emitente(itens, secoes=None):
+    """UF do emitente, deduzida do endereco do emitente ('Cidade-UF-CEP')."""
+    secoes = secoes or {}
+    limite = 1e18
+    dest = secoes.get("destinatario")
+    if dest:
+        limite = dest["y"]
+    achado = None
+    for e in sorted(itens, key=lambda t: (t["pagina"], t["y"])):
+        if e["y"] >= limite:
+            break
+        m = re.search(r"\b([A-Z]{2})\s*[-–]\s*CEP", str(e.get("texto") or ""))
+        if m and m.group(1) in UF_POR_CODIGO.values():
+            achado = m.group(1)
+    return achado
+
+
+def extrair_numero_nota(itens):
+    """Numero da NF lido do campo 'N. da NF' do DANFE.
+
+    Nunca usa protocolo / serie / pedido / lote / IE / valores: aceita apenas o
+    valor adjacente ao rotulo 'N°' (ou 'N° 8643' no mesmo token). O confronto
+    com o numero embutido na chave de acesso e feito na Etapa F.
+    """
+    for e in sorted(itens, key=lambda t: (t["pagina"], t["y"], t["x"])):
+        txt = str(e.get("texto") or "").strip()
+        m = re.fullmatch(r"[Nn][°ºoO0]?\.?\s*(\d{3,12})", txt)
+        if m:
+            return m.group(1), {"pagina": e["pagina"], "y": round(e["y"], 1),
+                                "x": round(e["x"], 1),
+                                "metodo": "rotulo 'N. da NF' no mesmo token"}
+    for e in sorted(itens, key=lambda t: (t["pagina"], t["y"], t["x"])):
+        txt = str(e.get("texto") or "").strip()
+        if re.fullmatch(r"[Nn][°ºoO0]?\.?", txt) and len(txt) <= 3:
+            v = valor_ao_lado(itens, e, r"(\d{3,12})", y_max=e["y"] + 60)
             if v:
-                numero = v
-                break
-    if not numero:
-        m = re.search(r"n(\d{3,9})", compacto_total)
-        if m and 3 <= len(m.group(1)) <= 9:
-            numero = m.group(1)
-    info["numero_nota"] = numero
+                return v, {"pagina": e["pagina"], "y": round(e["y"], 1),
+                           "x": round(e["x"], 1),
+                           "metodo": "rotulo 'N. da NF' (valor ao lado)"}
+    return None, None
 
-    # A serie esta embutida na chave de acesso (posicoes 23..25). Quando a
-    # chave passa no DV, essa e a fonte mais confiavel; caso contrario usa-se
-    # o rotulo 'SERIE' do OCR (que sofre com confusoes 'No'/'CONSUL').
-    serie = None
-    if chave_valida and len(chave) == 44 and chave.isdigit():
-        # confia na serie da chave so se o CNPJ embutido (digitos 7..20) for o
-        # do emitente: chaves "validas por acidente" (OCR deslocado) dao serie
-        # errada em 13016.pdf, 2199.pdf etc.
-        if chave[6:20] in _cnpjs_do_texto(itens):
-            serie = str(int(chave[22:25]))
-    if not serie:
-        serie = pegar_valor(itens, ["serie"], r"(\d{1,4})", y_max=900)
-        if not serie:
-            for e in itens:
-                ct = compacta(e["texto"])
-                if ct.startswith("serie"):
-                    m = re.search(r"(\d{1,4})", e["texto"])
-                    if m:
-                        serie = m.group(1)
-                        break
-    if isinstance(serie, str):
-        # valores so com letras ('No'/'CONSUL') nao sao serie: mantem digitos
-        if serie.isdigit():
-            serie = str(int(serie))
-        else:
-            m = re.search(r"(\d+)", serie)
-            serie = str(int(m.group(1))) if m else None
-    info["serie"] = serie
 
-    info["data_emissao"] = pegar_valor(itens, ["datadeemissao", "datadeemission"],
-                                       REG_DATA)
-    info["data_entrada_saida"] = pegar_valor(
-        itens, ["datadeentradasaid", "datadeentradasaida", "datadeentrada"],
-        REG_DATA)
-    info["hora_entrada_saida"] = pegar_valor(
-        itens, ["horadeentrada/said", "horadeentrada"], r"\d{2}:\d{2}")
-    info["valor_da_nota"] = pegar_valor(
-        itens, ["valordanota", "valordalanota", "valortotaldanota"],
-        REG_VALOR)
-    if not info["valor_da_nota"]:
-        # OCR trocou a virgula decimal por ponto ("11.284.80"): padrao
-        # tolerante sobre os mesmos rotulos (sem 'produtos', senao o rotulo
-        # 'VALOR TOTAL DOS PRODUTOS' roubaria o match do 'VALOR TOTAL DA NOTA')
-        info["valor_da_nota"] = pegar_valor(
-            itens, ["valordanota", "valordalanota", "valortotaldanota"],
-            REG_VALOR_TOL)
-    if not info["valor_da_nota"]:
-        # ultimo recurso: total dos produtos
-        info["valor_da_nota"] = pegar_valor(
-            itens, ["valortotaldosprodutos"], REG_VALOR_TOL)
-    naturaleza = pegar_valor(
-        itens, ["natureza daoperacao", "natureza"],
-        r"(.{10,90})", margem=70, y_max=900)
-    if naturaleza:
-        # recorta tudo o que vem depois de um "rotulo" de outra linha
-        naturaleza = re.split(r"\s+[A-ZÀ-Ú]{2,}[\s(]", naturaleza)[0].strip()
-    info["natureza_da_operacao"] = naturaleza
+def extrair_serie(itens):
+    """Serie da NF pelo rotulo SERIE (aceita 'SERIE1' colado)."""
+    for e in sorted(itens, key=lambda t: (t["pagina"], t["y"], t["x"])):
+        ct = compacta(e.get("texto"))
+        if ct.startswith("serie"):
+            m = re.search(r"(\d{1,4})", str(e.get("texto") or ""))
+            if m:
+                return m.group(1), {"pagina": e["pagina"],
+                                    "y": round(e["y"], 1),
+                                    "x": round(e["x"], 1),
+                                    "metodo": "rotulo SERIE no mesmo token"}
+    v = pegar_valor(itens, ["serie"], r"(\d{1,4})", y_max=900)
+    if v:
+        return v, {"metodo": "rotulo SERIE (valor ao lado)"}
+    return None, None
 
-    prot = pegar_valor(itens, ["protdeautorizacao", "prot.deautorizacao",
-                               "protocolo"], r"(\d{10,20})", y_max=900)
-    info["protocolo_autorizacao"] = prot
 
-    info["qr"] = next((e["texto"] for e in itens
-                       if "http" in e["texto"].lower()), None)
-
-    # ---- emitente ----
-    emitente = {}
-    cn = next((e for e in itens
-               if re.search(REG_CNPJ, e["texto"])), None)
-    if cn:
-        cnpj = re.search(REG_CNPJ, cn["texto"])
-        if cnpj:
-            emitente["cnpj_cpf"] = cnpj.group(0)
-    # razao social: bloco com "S.A." no quadrante superior esquerdo do emitente
+def extrair_emitente(itens, secoes=None):
+    """Emitente: CNPJ, razao social, inscricao estadual e UF."""
+    emitente = {"cnpj_cpf": None, "cnpj_cpf_formatado": None,
+                "razao_social": None, "inscricao_estadual": None, "uf": None}
+    primeiro_cnpj = None
+    for e in sorted(itens, key=lambda t: (t["pagina"], t["y"], t["x"])):
+        m = re.search(REG_CNPJ, str(e.get("texto") or ""))
+        if m:
+            primeiro_cnpj = m.group(0)
+            break
+    if primeiro_cnpj:
+        emitente["cnpj_cpf"] = re.sub(r"\D", "", primeiro_cnpj)
+        emitente["cnpj_cpf_formatado"] = primeiro_cnpj
     cand = [e for e in itens
             if e["y"] < 800 and e["x"] < 1100
             and re.fullmatch(r"[A-Za-zÀ-ú0-9.\- ]+", e["texto"])
@@ -1489,54 +587,46 @@ def extrair_infos(itens, arquivo_rel):
                           e["texto"], re.I)
             and not re.search(r"\d", e["texto"])]
     if cand:
-        # o emitente fica ABAIXO da canhoto (que tambem pode ter um 'LTDA'
-        # de destinatario) e acima do bloco do destinatario (y>800): o
-        # candidato de maior y no topo da pagina e o do emitente
         cand.sort(key=lambda e: e["y"], reverse=True)
-        # une os tokens da mesma linha ('CALCARIO' 'OURO' 'BRANCO' 'LTDA')
-        linha_txt = _linha_de(cand[0], itens)
-        if not re.search(r"\d", linha_txt) and \
-                re.search(r"S\.?\s*A\.?$|L\.?\s*T\.?\s*D\.?\s*A\b|S\.R\.L",
-                          linha_txt, re.I):
-            emitente["razao_social"] = linha_txt.strip(" .-–—,/")
+        linha = _linha_de(cand[0], itens)
+        if (not re.search(r"\d", linha)
+                and re.search(r"S\.?\s*A\.?$|L\.?\s*T\.?\s*D\.?\s*A\b|S\.R\.L",
+                              linha, re.I)):
+            emitente["razao_social"] = linha.strip(" .-–—,/")
         else:
             emitente["razao_social"] = cand[0]["texto"].strip(" .-–—,/")
-    ie_em = pegar_valor(itens, ["inscricaoestadual"], r"(\d{6,12})",
-                        y_min=0, y_max=900)
-    emitente["inscricao_estadual"] = ie_em
-    info["emitente"] = emitente
-    # ---- destinatario ----
-    # A altura do bloco do destinatario varia com o layout (MAP ~780-950,
-    # ADM/KCL ~650-900, CALCARIO ~490-800). O cabecalho 'DESTINATARIO/
-    # REMETENTE' existe em todos; ancorar a janela nele evita capturar o
-    # bloco da transportadora (que fica logo abaixo) nas janelas fixas.
-    # Depois tentam-se as janelas classicas (915..1230) e a ampliada
-    # (780..1230, DANFEs de 2024) como plano B.
-    Y_JANELAS = []
-    rot_dest = achar_rotulo(itens, ["destinatarioremetente", "destinatario"])
+    emitente["inscricao_estadual"] = pegar_valor(
+        itens, ["inscricaoestadual"], r"(\d{6,12})", y_max=900)
+    emitente["uf"] = uf_do_emitente(itens, secoes)
+    return emitente
+
+
+def extrair_destinatario(itens, secoes=None):
+    """Bloco DESTINATARIO/REMETENTE (janela ancorada no titulo do bloco)."""
+    secoes = secoes or {}
+    janelas = []
+    rot_dest = secoes.get("destinatario")
     if rot_dest:
-        Y_JANELAS.append((rot_dest["y"] - 5, rot_dest["y"] + 420))
-    Y_JANELAS.extend(((915, 1230), (780, 1230)))
-    dest = {}
+        janelas.append((rot_dest["y"] - 5, rot_dest["y"] + 420))
+    janelas.extend(((915, 1230), (780, 1230)))
+
+    dest = {"nome": None, "cnpj_cpf": None, "endereco": None, "municipio": None,
+            "uf": None, "cep": None, "pais": None, "telefono": None,
+            "inscricao_estadual": None}
 
     def _em_dest(chamar, *args, **kwargs):
-        for y0, y1 in Y_JANELAS:
+        for y0, y1 in janelas:
             v = chamar(*args, **kwargs, y_min=y0, y_max=y1)
             if v:
                 return v
         return None
 
-    dest["nome"] = _em_dest(
-        pegar_texto_linha, itens, ["nomerazaosocial"], r"(.{2,60})",
-        margem=60)
+    dest["nome"] = _em_dest(pegar_texto_linha, itens, ["nomerazaosocial"],
+                            r"(.{2,60})", margem=60)
     if not dest["nome"]:
-        dest["nome"] = _em_dest(
-            pegar_valor, itens, ["nomerazaosocial"], r"(.{2,60})",
-            margem=60)
+        dest["nome"] = _em_dest(pegar_valor, itens, ["nomerazaosocial"],
+                                r"(.{2,60})", margem=60)
     if not dest["nome"] and rot_dest:
-        # OCR pode destruir o rotulo 'NOME/RAZAO SOCIAL' ('NOMERALAO SCCIAL');
-        # o nome do destinatario e o primeiro texto da coluna da esquerda
-        # logo abaixo do cabecalho do bloco.
         for e in sorted(itens, key=lambda t: (t["y"], t["x"])):
             if not (rot_dest["y"] + 5 < e["y"] <= rot_dest["y"] + 140):
                 continue
@@ -1552,170 +642,424 @@ def extrair_infos(itens, arquivo_rel):
                 continue
             dest["nome"] = e["texto"].strip()
             break
-    dest["cnpj_cpf"] = _em_dest(
-        pegar_valor, itens,
-        ["cnpjcpf", "cnpicpf", "cnpjicpf", "cnpi", "cpfcnpj"],
-        REG_CNPJ + r"|" + REG_CPF,
-        margem=60)
+    dest["cnpj_cpf"] = _em_dest(pegar_valor, itens,
+                                ["cnpjcpf", "cnpicpf", "cnpjicpf", "cnpi",
+                                 "cpfcnpj"],
+                                REG_CNPJ + r"|" + REG_CPF, margem=60)
     if not dest["cnpj_cpf"]:
-        # OCR pode destruir o rotulo 'CNPJ/CPF': usa o primeiro CNPJ/CPF da
-        # janela do destinatario (o do emitente fica acima do cabecalho).
-        y0, y1 = Y_JANELAS[0]
+        y0, y1 = janelas[0]
         for e in sorted(itens, key=lambda t: (t["y"], t["x"])):
             if not (y0 <= e["y"] <= y1):
                 continue
-            m = re.search(REG_CNPJ + r"|" + REG_CPF, e["texto"])
+            m = re.search(REG_CNPJ + r"|" + REG_CPF, str(e.get("texto") or ""))
             if m:
                 dest["cnpj_cpf"] = m.group(0)
                 break
-    if not dest["cnpj_cpf"]:
-        m = re.search(REG_CNPJ + r"|" + REG_CPF, compacto_total)
-        dest["cnpj_cpf"] = m.group(0) if m else None
-    dest["endereco"] = _em_dest(
-        pegar_texto_linha, itens, ["endereco"], r"(.{5,90})", margem=60)
-    if not dest["endereco"]:
-        m = re.search(r"endereco\s*([A-Z0-9.,À-ú\- ]{5,90})", compacto_total)
-        dest["endereco"] = m.group(1) if m else None
-    # Guardas anti-lixo OCR: endereco nunca e so digitos (CPF/data
-    # capturados por engano quando o bloco destinatario vem falhado)
-    # nem mera repeticao do nome do destinatario.
+    dest["endereco"] = _em_dest(pegar_texto_linha, itens, ["endereco"],
+                                r"(.{5,90})", margem=60)
     if dest["endereco"]:
-        _so_dig = "".join(c for c in dest["endereco"] if c.isdigit())
-        _letras = "".join(c for c in dest["endereco"] if c.isalpha())
-        if not _letras and len(_so_dig) >= 6:
+        so_digitos = "".join(c for c in dest["endereco"] if c.isdigit())
+        letras = "".join(c for c in dest["endereco"] if c.isalpha())
+        if not letras and len(so_digitos) >= 6:
             dest["endereco"] = None
-        elif (dest.get("nome") and dest["endereco"]
-                and compacta(dest["endereco"]) == compacta(dest["nome"])):
+        elif (dest.get("nome")
+              and compacta(dest["endereco"]) == compacta(dest["nome"])):
             dest["endereco"] = None
-    dest["municipio"] = _em_dest(
-        pegar_valor, itens, ["municipio"], r"([A-Za-zÀ-ú]{3,30})")
-    dest["uf"] = _em_dest(
-        pegar_valor, itens, ["uf"], r"([A-Za-zÀ-ú]{2,6})")
+    dest["municipio"] = _em_dest(pegar_valor, itens, ["municipio"],
+                                 r"([A-Za-zÀ-ú]{3,30})")
+    dest["uf"] = _em_dest(pegar_valor, itens, ["uf"], r"([A-Za-zÀ-ú]{2,6})")
     if isinstance(dest["uf"], str) and len(dest["uf"]) >= 2:
-        # "MTBrasil" ou "MTB" -> "MT"
         dest["uf"] = re.sub(r"^([A-Z]{2}).*", r"\1", dest["uf"])
-    dest["cep"] = _em_dest(
-        pegar_valor, itens, ["cep"], r"(\d{2,3}[\.\-]?\d{3}[\.\-]?\d{3})")
-    if not dest["cep"]:
-        m = re.search(r"cep[\.:]?\s*(\d{5,8})", compacto_total)
-        dest["cep"] = m.group(1) if m else None
-    dest["pais"] = _em_dest(
-        pegar_valor, itens, ["pais"], r"([A-Za-zÀ-ú]{4,15})")
+    dest["cep"] = _em_dest(pegar_valor, itens, ["cep"],
+                           r"(\d{2,3}[\.\-]?\d{3}[\.\-]?\d{3})")
+    dest["pais"] = _em_dest(pegar_valor, itens, ["pais"], r"([A-Za-zÀ-ú]{4,15})")
     if isinstance(dest["pais"], str):
-        # "MTBrasil" -> "Brasil" (estado+pais colados)
         dest["pais"] = re.sub(r"^[A-Z]{2}(?=[A-ZÀ-Ú])", "", dest["pais"])
-    dest["telefono"] = _em_dest(
-        pegar_valor, itens, ["fone/fax", "fone"],
-        r"([(]?\d{2,5}[)]?[\d\- ]{5,18})")
-    dest["inscricao_estadual"] = _em_dest(
-        pegar_valor, itens, ["inscricaoestadual"], r"(\d{6,12})")
-    info["destinatario"] = dest
+    dest["telefono"] = _em_dest(pegar_valor, itens, ["fone/fax", "fone"],
+                                r"([(]?\d{2,5}[)]?[\d\- ]{5,18})")
+    dest["inscricao_estadual"] = _em_dest(pegar_valor, itens,
+                                          ["inscricaoestadual"], r"(\d{6,12})")
+    return dest
 
-    # ---- transportadora ----
-    Y_TRANS = (1450, 1760)
-    transp = {}
-    transp["razao_social"] = pegar_valor(
-        itens, ["razaosocial"], r"(.{3,60})", y_min=Y_TRANS[0],
-        y_max=Y_TRANS[1], margem=60)
-    transp["cnpj_cpf"] = pegar_valor(
-        itens, ["cnpj"], r"(\d{2,3}\.\d{3}\.\d{3}/\d{3,6}[ -]\d{1,2})",
-        y_min=Y_TRANS[0], y_max=Y_TRANS[1], margem=60)
-    transp["placa"] = pegar_valor(
-        itens, ["placadoveiculo", "placadovehiculo"],
-        r"([A-Za-z]{2,4}[- ]?[0-9]{1,5}[- ]?[A-Za-z]{1,4}[- ]?[0-9]{0,4})",
-        y_min=Y_TRANS[0], y_max=Y_TRANS[1], margem=60)
-    info["transportadora"] = transp
 
-    # Bloco VOLUMES TRANSPORTADOS: os rotulos (PESO BRUTO / PESO LIQUIDO) e
-    # os valores ficam em FILAS separadas e a caixa muda de altura com o
-    # layout (neste lote aparece em ~1660, ~1680, ~1330, ~1260...). Tenta-se
-    # a janela classica (1640-1900), a banda intermediaria (1200-1640, ex.:
-    # 8645/8646/8649/8662/8696) e, por fim, a pagina inteira - e em todas
-    # elas o valor e procurado na COLUNA de baixo do rotulo
-    # (pegar_valor_peso), o que evita ler a inscricao estadual da
-    # transportadora ('254783430' / '133601609', que fica logo ACIMA do
-    # rotulo) como se fosse peso.
-    JANELAS_PESO = ((1640, 1900), (1200, 1640), (None, None))
+def extrair_transportadora(itens, secoes=None):
+    """Bloco TRANSPORTADOR: janela ancorada no titulo (layouts variam muito)."""
+    secoes = secoes or {}
+    rot = secoes.get("transporte")
+    janelas = []
+    if rot:
+        janelas.append((rot["y"] - 5, rot["y"] + 420))
+    janelas.extend(((1450, 1760), (1150, 1500)))
+
+    def _em_janela(chamar, *args, **kwargs):
+        for y0, y1 in janelas:
+            v = chamar(*args, **kwargs, y_min=y0, y_max=y1)
+            if v:
+                return v
+        return None
+
+    return {
+        "razao_social": _em_janela(pegar_valor, itens, ["razaosocial"],
+                                   r"(.{3,60})", margem=60),
+        "cnpj_cpf": _em_janela(
+            pegar_valor, itens, ["cnpj"],
+            r"(\d{2,3}\.\d{3}\.\d{3}/\d{3,6}[ -]\d{1,2})", margem=60),
+        "placa": _em_janela(
+            pegar_valor, itens, ["placadoveiculo", "placadovehiculo"],
+            r"([A-Za-z]{2,4}[- ]?[0-9]{1,5}[- ]?[A-Za-z]{1,4}[- ]?[0-9]{0,4})",
+            margem=60),
+    }
+
+
+def extrair_pesos(itens, secoes=None):
+    """Peso bruto/liquido no bloco VOLUMES TRANSPORTADOS.
+
+    A faixa e delimitada pelas SECOES (titulo do transportador -> titulo da
+    tabela de produtos) e o valor e procurado na COLUNA do rotulo. Como plano B
+    usam-se janelas mais amplas e, por fim, a pagina inteira.
+    """
+    secoes = secoes or {}
+    ini = (secoes.get("transporte") or {}).get("y")
+    fim = (secoes.get("produtos") or {}).get("y")
+    janelas = []
+    if ini is not None and fim is not None and fim > ini:
+        # a faixa da secao termina um pouco ABAIXO do titulo da tabela: nos
+        # DANFEs em que o titulo sobe, o valor do peso fica ligeiramente dentro
+        janelas.append((ini - 10, fim + 80))
+    if ini is not None:
+        janelas.append((ini - 10, ini + 560))
+    janelas.extend(((1200, 1640), (1640, 1900), (None, None)))
+
+    pesos = {}
     for campo, rotulos in (("peso_bruto", ROTULOS_PESO_BRUTO),
                            ("peso_liquido", ROTULOS_PESO_LIQUIDO)):
         valor = None
-        for y0, y1 in JANELAS_PESO:
+        for y0, y1 in janelas:
             valor = pegar_valor_peso(itens, rotulos, REG_PESO, margem=60,
                                      y_min=y0, y_max=y1)
             if valor:
                 log.info("%s: janela y=%s..%s -> %r", campo, y0, y1, valor)
                 break
         if not valor:
-            log.warning("%s: NAO encontrado (janelas %s)", campo, JANELAS_PESO)
-        info[campo] = valor
+            log.warning("%s: NAO encontrado (janelas %s)", campo, janelas)
+        pesos[campo] = valor
+    return pesos
 
-    # ---- produtos ----
-    ini_y = fin_y = None
-    # alguns DANFEs (ex.: calcario) rotulam a secao no plural: 'DADOS DOS
-    # PRODUTOS/SERVICOS', 'DADOS DO PRODUTO/SERVICO' etc. - por isso varias
-    # variantes (singular/plural) sao procuradas
-    e1 = achar_rotulo(itens, [
-        "dadosdoproduto", "dadosdoprodutos", "dadosdosprodutos",
-        "dadosdoprodutoservicos", "dadosdoprodutosservicos",
-        "dadosdosprodutoservicos", "dadosdosprodutosservicos",
-        "dadosdoprodutoservicio", "dadosdosprodutoservicio",
-        "datosdoproduto", "datosdoprodutos", "dadosdelproducto",
-    ])
-    e2 = achar_rotulo(itens, ["dadosadicionais", "datosadicionais"])
-    if e1:
-        ini_y = e1["y"] + 8  # excluir o titulo "DADOS DO PRODUTO" da tabela
-    if e2:
-        fin_y = e2["y"]
-    if not e1:
-        log.debug("campos: rotulo 'DADOS DO PRODUTO' nao encontrado")
-    if not e2:
-        log.debug("campos: rotulo 'DADOS ADICIONAIS' nao encontrado")
-    produtos = []
-    regiao_ok = bool(ini_y and fin_y and ini_y < fin_y)
-    if regiao_ok:
-        for pag in paginas:
-            produtos.extend(extrair_produtos(itens, ini_y, fin_y, pag))
-        log.info("produtos: total combinado (paginas) = %d", len(produtos))
-    else:
-        log.warning("produtos: regiao de produtos invalida "
-                    "(e1=%s e2=%s ini_y=%s fin_y=%s)",
-                    bool(e1), bool(e2), ini_y, fin_y)
-    # Plano B: cabecalho da tabela ilegivel no OCR (ex.: DANFEs ADM/KCL) ou
-    # celulas que continuaram coladas apos o realinhamento -> extrai por
-    # conteudo, classificando cada token pelo padrao (nao usa o cabecalho).
-    if not produtos or any(_produto_ruim(p) for p in produtos):
-        lo = ini_y if regiao_ok else 0.0
-        hi = fin_y if regiao_ok else 1e18
-        alt = []
-        for pag in paginas:
-            alt.extend(extrair_produtos_conteudo(itens, lo, hi, pag))
-        if alt and not any(_produto_suspeito(p) for p in alt):
-            log.info("produtos: extracao por conteudo (fallback) = %d item(ns)",
-                     len(alt))
-            produtos = alt
-    info["produtos"] = produtos
 
-    # volume total em litros (combustiveis nao tem balanca; litros != peso)
-    completar_volume_litros(info, itens)
+MARCADORES_FIM_ADICIONAIS = ("cnpj0", "empresa", "geradonosistema",
+                             "assinatura", "chegadadata", "saidaddata",
+                             "nomecompleto", "cpfrgdoc")
 
-    # ---- dados adicionais ----
-    dados_extra = []
-    if e2:
-        for e in itens:
-            if e["y"] > e2["y"] and e["x"] < e2["x"] + 1400:
-                dados_extra.append(e["texto"])
-        dados_extra.sort()
-    info["dados_adicionais"] = " | ".join(dados_extra) if dados_extra else None
 
-    # ---- texto OCR completo ----
-    ent = sorted(itens, key=lambda e: (e["y"], e["x"]))
-    info["texto_ocr"] = "\n".join(
-        f"[p{e['pagina']} y={e['y']:.0f} x={e['x']:.0f}] {e['texto']}"
-        for e in ent)
+def extrair_dados_adicionais(itens, secoes=None):
+    """Dados adicionais na ORDEM DE LEITURA (linha a linha), nao alfabetica."""
+    secoes = secoes or {}
+    rot = secoes.get("adicionais")
+    if not rot:
+        return None
+    limite_x = None
+    for e in itens:
+        if "informacoescomplementares" in compacta(e.get("texto")):
+            limite_x = e["x"] + 1200.0
+            break
+    linhas = []
+    for e in sorted(itens, key=lambda t: (t["pagina"], t["y"], t["x"])):
+        if e["y"] <= rot["y"]:
+            continue
+        if limite_x is not None and e["x"] > limite_x:
+            continue
+        ct = compacta(e.get("texto"))
+        if ct.startswith("reservadoaofisco"):
+            continue
+        if any(ct.startswith(m) for m in MARCADORES_FIM_ADICIONAIS):
+            break
+        if linhas and abs(linhas[-1][0] - e["y"]) <= 8:
+            linhas[-1][2].append(e["texto"])
+        else:
+            linhas.append([e["y"], e["pagina"], [e["texto"]]])
+    if not linhas:
+        return None
+    return " | ".join(" ".join(txt) for _y, _p, txt in linhas)
 
-    return info
+
 # ---------------------------------------------------------------------------
-# Processamento principal
+# Campos basicos (Etapa E) -> valor + evidencia
+# ---------------------------------------------------------------------------
+
+def campos_basicos(itens):
+    """Datas, valores, natureza da operacao e protocolo do DANFE."""
+    campos = {}
+
+    def registrar(nome, valor, metodo):
+        campos[nome] = {"valor": valor,
+                        "evidencia": {"metodo": metodo} if metodo else None}
+
+    valor_nota = pegar_valor(itens, ["valordanota", "valordalanota",
+                                     "valortotaldanota"], REG_VALOR)
+    metodo = "rotulo 'VALOR TOTAL DA NOTA'"
+    if not valor_nota:
+        valor_nota = pegar_valor(itens, ["valordanota", "valordalanota",
+                                         "valortotaldanota"], REG_VALOR_TOL)
+        metodo = "rotulo 'VALOR TOTAL DA NOTA' (virgula lida como ponto)"
+    registrar("valor_da_nota", valor_nota, metodo if valor_nota else "nao lido")
+    registrar("valor_total_dos_produtos",
+              pegar_valor(itens, ["valortotaldosprodutos"], REG_VALOR_TOL),
+              "rotulo 'VALOR TOTAL DOS PRODUTOS'")
+    registrar("data_emissao",
+              pegar_valor(itens, ["datadeemissao", "datadeemisao"], REG_DATA),
+              "rotulo 'DATA DE EMISSAO'")
+    registrar("data_entrada_saida",
+              pegar_valor(itens, ["datadeentradasaid", "datadeentradasaida",
+                                  "datadeentrada"], REG_DATA),
+              "rotulo 'DATA DE ENTRADA/SAIDA'")
+    registrar("hora_entrada_saida",
+              pegar_valor(itens, ["horadeentrada/said", "horadeentrada"],
+                          r"\d{2}:\d{2}"),
+              "rotulo 'HORA DE ENTRADA/SAIDA'")
+    registrar("protocolo_autorizacao",
+              pegar_valor(itens, ["protdeautorizacao", "protocolo"],
+                          r"(\d{10,20})", y_max=900),
+              "rotulo 'PROT. DE AUTORIZACAO'")
+    naturaleza = pegar_valor(itens, ["naturezadaoperacao", "natureza"],
+                             r"(.{10,90})", margem=70, y_max=900)
+    if naturaleza:
+        naturaleza = re.split(r"\s+[A-ZÀ-Ú]{2,}[\s(]", naturaleza)[0].strip()
+    registrar("natureza_da_operacao", naturaleza,
+              "rotulo 'NATUREZA DA OPERACAO'")
+    return campos
+
+
+# ---------------------------------------------------------------------------
+# Etapa C a F - montagem do registro da nota
+# ---------------------------------------------------------------------------
+
+CAMPOS_NUCLEARES = ["numero_nota", "data_emissao", "valor_da_nota", "serie",
+                    "emitente.razao_social", "emitente.cnpj_cpf",
+                    "destinatario.nome", "destinatario.cnpj_cpf"]
+
+
+def extrair_infos(itens, arquivo_rel, dpi=DPI_REFERENCIA):
+    """Constroi o dict completo da nota (Etapas C a F).
+
+    Os campos numericos saem ainda CRUS (a normalizacao BR e feita por
+    ``normalizar_campos_numericos``) e a procedencia de cada campo prioritario
+    fica em ``_auditoria_bruta`` (consumida por ``montar_auditoria``).
+    """
+    log.info("%s | extraindo campos (itens=%d)", arquivo_rel, len(itens))
+    secoes = detectar_secoes(itens)
+    paginas = sorted({e["pagina"] for e in itens})
+
+    modelo = "desconhecido"
+    if any("danfe" in compacta(e["texto"]) for e in itens):
+        modelo = "NF-e (DANFE)"
+    elif any("nfe" in compacta(e["texto"]) for e in itens):
+        modelo = "NF-e"
+
+    info = {
+        "arquivo": arquivo_rel.replace("\\", "/"),
+        "caminho_relativo": arquivo_rel.replace("\\", "/"),
+        "paginas": len(paginas),
+        "chave_de_acesso": None,
+        "chave_valida": False,
+        "modelo": modelo,
+    }
+
+    # ---- campos basicos ---------------------------------------------------
+    for nome, dados in campos_basicos(itens).items():
+        info[nome] = dados["valor"]
+    info["qr"] = next((e["texto"] for e in itens
+                       if "http" in e["texto"].lower()), None)
+
+    # ---- numero / serie (lidos do DANFE; conferidos depois com a chave) ---
+    numero, ev_numero = extrair_numero_nota(itens)
+    serie, ev_serie = extrair_serie(itens)
+    info["numero_nota"] = numero
+    info["serie"] = serie
+
+    # ---- blocos -----------------------------------------------------------
+    emitente = extrair_emitente(itens, secoes)
+    destinatario = extrair_destinatario(itens, secoes)
+    transportadora = extrair_transportadora(itens, secoes)
+    pesos = extrair_pesos(itens, secoes)
+    info["emitente"] = emitente
+    info["destinatario"] = destinatario
+    info["transportadora"] = transportadora
+    info["peso_bruto"] = pesos.get("peso_bruto")
+    info["peso_liquido"] = pesos.get("peso_liquido")
+    info["dados_adicionais"] = extrair_dados_adicionais(itens, secoes)
+
+    # ---- chave de acesso (Etapa E/F, com confirmacao cruzada) ------------
+    cnpjs = cnpjs_do_texto(itens)
+    ctx = montar_contexto(cnpjs=cnpjs, numero=numero, serie=serie,
+                          data_emissao=info.get("data_emissao"),
+                          uf_emitente=emitente.get("uf"))
+    res_chave = escolher_chave(itens, ctx)
+    chave = res_chave["chave"]
+    info["chave_de_acesso"] = chave
+    info["chave_valida"] = bool(res_chave["valida"])
+    info["chave_metodo"] = res_chave["metodo"]
+    info["chave_confianca"] = res_chave.get("confianca")
+    info["chave_candidatos"] = [
+        {"chave": c["chave"], "dv_valido": bool(c["checks"].get("dv")),
+         "confirmada": bool(c["valida"]), "score": c["score"],
+         "metodo": c.get("metodo"),
+         "checks": {k: bool(v) for k, v in (c["checks"] or {}).items()},
+         "motivos": c.get("motivos")}
+        for c in res_chave["candidatos"][:6]]
+    alertas = list(res_chave["alertas"])
+    info["_faixas_chave"] = [
+        {"origem": f["origem"], "n_digitos": f["n_digitos"],
+         "bruto": f["bruto"], "pagina": f["pagina"], "x": f["x"],
+         "y": f["y"]} for f in res_chave["faixas"][:6]]
+    dec = decompor_chave(chave) if chave else None
+    if dec:
+        info["chave_uf"] = dec["uf"]
+        info["chave_cnpj_emitente"] = dec["cnpj"]
+    # numero/serie: se o rotulo falhou, a chave confirmada manda
+    if dec and info["chave_valida"]:
+        if not info["numero_nota"]:
+            info["numero_nota"] = str(dec["numero_int"])
+            ev_numero = {"metodo": "numero embutido na chave confirmada"}
+        if not info["serie"]:
+            info["serie"] = str(int(dec["serie"]))
+            ev_serie = {"metodo": "serie embutida na chave confirmada"}
+    info["numero_nota_normalizado"] = (
+        int(re.sub(r"\D", "", str(info["numero_nota"])))
+        if info["numero_nota"] else None)
+    if isinstance(info["serie"], str):
+        m = re.search(r"(\d+)", info["serie"])
+        info["serie"] = str(int(m.group(1))) if m else None
+
+    return _montar_produtos_e_auditoria(info, itens, dpi, res_chave, pesos,
+                                        numero, serie, ev_numero, ev_serie,
+                                        alertas)
+
+
+def _montar_produtos_e_auditoria(info, itens, dpi, res_chave, pesos, numero,
+                                 serie, ev_numero, ev_serie, alertas):
+    """Extrai/classifica os produtos e monta a auditoria bruta + alertas."""
+    diag_prod = {}
+    produtos = extrair_produtos_do_documento(itens, dpi=dpi,
+                                             diagnostico=diag_prod)
+    info["_diagnostico_produtos"] = diag_prod
+    for prod in produtos:
+        classif = classificar(prod.get("descricao"), ncm=prod.get("ncm"),
+                              codigo=prod.get("codigo"),
+                              unidade=prod.get("unidade"))
+        prod["descricao_original"] = classif["descricao_original"]
+        prod["nome_produto_normalizado"] = classif["nome_produto_normalizado"]
+        prod["categoria"] = classif["categoria"]
+        prod["subcategoria"] = classif["subcategoria"]
+        prod["formulacao"] = classif["formulacao"]
+        prod["confianca_classificacao"] = classif["confianca_classificacao"]
+        prod["caracteristicas"] = classif["caracteristicas"]
+        prod["evidencias_classificacao"] = classif["evidencias"]
+        prod["revisao_manual"] = classif["revisao_manual"]
+        prod["valores_coerentes"] = bool(prod.pop("_numericos_resolvidos",
+                                                 False))
+        for a in prod.get("alertas") or []:
+            alertas.append(f"item {prod.get('codigo') or '?'}: {a}")
+    info["produtos"] = produtos
+    log.info("%s | produtos identificados: %d", info.get("arquivo"), len(produtos))
+
+    info["_auditoria_bruta"] = {
+        "chave_de_acesso": {
+            "valor_original": (res_chave["faixas"][0]["bruto"]
+                               if res_chave["faixas"] else None),
+            "valor": info.get("chave_de_acesso"),
+            "metodo": res_chave["metodo"],
+            "confianca": res_chave.get("confianca"),
+            "evidencia": ({"pagina": res_chave["faixas"][0]["pagina"],
+                           "x": res_chave["faixas"][0]["x"],
+                           "y": res_chave["faixas"][0]["y"]}
+                          if res_chave["faixas"] else None)},
+        "numero_nota": {"valor_original": numero,
+                        "valor": info.get("numero_nota"),
+                        "metodo": (ev_numero or {}).get("metodo"),
+                        "evidencia": ev_numero},
+        "serie": {"valor_original": serie, "valor": info.get("serie"),
+                  "metodo": (ev_serie or {}).get("metodo"),
+                  "evidencia": ev_serie},
+        "peso_bruto": {"valor_original": pesos.get("peso_bruto"),
+                       "metodo": "coluna do rotulo 'PESO BRUTO'"},
+        "peso_liquido": {"valor_original": pesos.get("peso_liquido"),
+                         "metodo": "coluna do rotulo 'PESO LIQUIDO'"},
+    }
+    info["alertas"] = alertas
+    completar_volume_litros(info, itens)
+    return info
+
+
+def montar_auditoria(info):
+    """Monta o bloco ``auditoria`` (valor original -> normalizado + metodo).
+
+    Consome os auxiliares ``_auditoria_bruta``/``_diagnostico_produtos`` e
+    remove-os do registro final.
+    """
+    brutos = info.pop("_auditoria_bruta", {}) or {}
+    diag = info.pop("_diagnostico_produtos", None)
+    auditoria = {}
+    for campo, dados in brutos.items():
+        item = dict(dados)
+        item["valor_normalizado"] = info.get(campo)
+        auditoria[campo] = item
+    auditoria["produtos"] = [
+        {"item": i,
+         "descricao_original": p.get("descricao_original"),
+         "nome_produto_normalizado": p.get("nome_produto_normalizado"),
+         "categoria": p.get("categoria"),
+         "subcategoria": p.get("subcategoria"),
+         "confianca_classificacao": p.get("confianca_classificacao"),
+         "valores_coerentes": p.get("valores_coerentes"),
+         "evidencia": p.get("evidencia"),
+         "alertas": p.get("alertas")}
+        for i, p in enumerate(info.get("produtos") or [], 1)]
+    auditoria["tabela_produtos"] = diag
+    auditoria["faixas_chave"] = info.pop("_faixas_chave", [])
+    info["auditoria"] = auditoria
+    return info
+
+
+def _campo_aninhado(info, camino):
+    """Le um campo anidado com notacao 'a.b.c'."""
+    atual = info
+    for parte in camino.split("."):
+        if not isinstance(atual, dict):
+            return None
+        atual = atual.get(parte)
+        if atual is None:
+            return None
+    return atual
+
+
+def avaliar_completude(info, chave_valida):
+    """Decide entre 'completa' e 'parcial' e explica o motivo.
+
+    Regras reavaliadas: alem da chave confirmada e dos campos nucleares, a
+    ausencia de produtos, itens sem descricao ou registros duplicados tornam a
+    extracao PARCIAL (antes bastava o DV da chave).
+    """
+    motivos = []
+    if not chave_valida:
+        motivos.append("chave de acesso nao confirmada (DV e/ou campos)")
+    faltantes = [c for c in CAMPOS_NUCLEARES
+                 if _campo_aninhado(info, c) in (None, "")]
+    if faltantes:
+        motivos.append("campos nucleares ausentes: " + ", ".join(faltantes))
+    produtos = info.get("produtos")
+    if not isinstance(produtos, list) or not produtos:
+        motivos.append("nenhum produto identificado")
+    else:
+        criticos = [a for a in (info.get("alertas") or [])
+                    if "sem descricao" in a or "duplicado" in a]
+        motivos.extend(criticos)
+    if not motivos:
+        return "completa", None
+    return "parcial", "; ".join(motivos)
+
+
+# ---------------------------------------------------------------------------
+# Persistencia, identificacao provisoria e deduplicacao
 # ---------------------------------------------------------------------------
 
 def salvar_json(datos, ruta):
@@ -1728,120 +1072,298 @@ def salvar_json(datos, ruta):
 
 
 def carregar_json(ruta):
-    if ruta.exists():
-        try:
-            with open(ruta, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            print(f"!! NAO foi possivel ler o JSON existente ({e}); sera criado do zero. ")
+    ruta = Path(ruta)
+    if not ruta.exists():
+        return {}
+    try:
+        with open(ruta, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:  # noqa: BLE001
+        print(f"!! NAO foi possivel ler o JSON existente ({e}); sera criado do zero. ")
     return {}
 
 
-# ---------------------------------------------------------------------------
-# Completude da extracao (status "completa" / "parcial")
-# ---------------------------------------------------------------------------
-
-CAMPOS_NUCLEARES = [
-    "numero_nota",
-    "data_emissao",
-    "valor_da_nota",
-    "serie",
-    "emitente.razao_social",
-    "emitente.cnpj_cpf",
-    "destinatario.nome",
-    "destinatario.cnpj_cpf",
-]
+def hash_do_arquivo(caminho) -> str | None:
+    """SHA-1 do conteudo do PDF (identificacao independente do nome/pasta)."""
+    try:
+        h = hashlib.sha1()
+        with open(caminho, "rb") as f:
+            for bloco in iter(lambda: f.read(65536), b""):
+                h.update(bloco)
+        return h.hexdigest()
+    except OSError:
+        return None
 
 
-def _campo_aninhado(info, camino):
-    """Le um campo anidado com notacion 'a.b.c'."""
-    atual = info
-    for parte in camino.split("."):
-        if not isinstance(atual, dict):
-            return None
-        atual = atual.get(parte)
-        if atual is None:
-            return None
-    return atual
+def chave_do_registro(info) -> str:
+    """Chave do registro no JSON.
 
-
-def avaliar_completude(info, chave_valida):
-    """Decide se a extracao foi completa ou parcial.
-
-    Completa -> chave com DV valido E todos os campos nucleares presentes.
-    Parcial  -> em qualquer outro caso (devolve tambem o motivo).
+    Usa a chave de acesso SOMENTE quando ela foi confirmada (DV + campos). Caso
+    contrario usa uma identificacao provisoria estavel (arquivo + hash de
+    conteudo), de modo que uma chave nao validada nunca vire identificador
+    unico nem crie registros duplicados entre execucoes.
     """
-    if not chave_valida:
-        return "parcial", "chave de acesso com digito verificador invalido (DV)"
-    faltantes = [c for c in CAMPOS_NUCLEARES
-                 if _campo_aninhado(info, c) in (None, "")]
-    if faltantes:
-        return "parcial", "campos nucleares ausentes: " + ", ".join(faltantes)
-    return "completa", None
+    if info.get("chave_valida") and info.get("chave_de_acesso"):
+        return str(info["chave_de_acesso"])
+    base = info.get("id_documento") or info.get("caminho_relativo") \
+        or info.get("arquivo") or "documento"
+    return f"ARQ-{base}"
 
 
-def processar_pdf(caminho, raiz, engine, dpi):
-    """Devolve (info_dict, chave, chave_valida, motivo_error)."""
-    rel = str(caminho.relative_to(raiz))
+def procurar_registro(datos, info):
+    """Localiza um registro ja existente para o MESMO documento.
+
+    Compara, em ordem: id_documento, hash do conteudo, caminho relativo e, por
+    fim, a chave de acesso confirmada. Evita que novas execucoes criem versoes
+    duplicadas da mesma nota.
+    """
+    alvo_id = info.get("id_documento")
+    alvo_hash = info.get("hash_arquivo")
+    caminhos = {str(info.get("caminho_relativo") or "").replace("\\", "/"),
+                str(info.get("arquivo") or "").replace("\\", "/")}
+    chave = info.get("chave_de_acesso") if info.get("chave_valida") else None
+    for k, reg in (datos or {}).items():
+        if not isinstance(reg, dict):
+            continue
+        if alvo_id and reg.get("id_documento") == alvo_id:
+            return k
+        if alvo_hash and reg.get("hash_arquivo") == alvo_hash:
+            return k
+        caminho_reg = str(reg.get("caminho_relativo")
+                          or reg.get("arquivo") or "").replace("\\", "/")
+        if caminho_reg and caminho_reg in caminhos:
+            return k
+        if chave and reg.get("chave_valida") and reg.get("chave_de_acesso") == chave:
+            return k
+    return None
+
+
+def _vazio(valor) -> bool:
+    if valor is None:
+        return True
+    if isinstance(valor, str):
+        return not valor.strip()
+    if isinstance(valor, (list, dict)):
+        return len(valor) == 0
+    return False
+
+
+CAMPOS_NAO_PRESERVAVEIS = ("historico", "alertas", "alertas_por_item",
+                           "chave_candidatos", "auditoria",
+                           "campos_preservados", "status_extracao",
+                           "motivo_extracao_parcial", "revisao_manual",
+                           # a chave/validade SEMPRE vem da nova validacao: a
+                           # anterior (nao confirmada) fica no historico e nos
+                           # candidatos, nunca no campo principal
+                           "chave_de_acesso", "chave_valida", "chave_metodo",
+                           "chave_confianca")
+
+
+def fundir_registro(antigo, novo):
+    """Mescla o novo registro com um anterior do MESMO documento.
+
+    Nunca apaga informacao valida: campos que ficaram vazios na nova extracao
+    e que existiam antes sao preservados e registrados em
+    ``campos_preservados`` (com alerta). Mudancas de chave ficam no
+    ``historico``. Devolve ``(registro, alteracoes)``.
+    """
+    if not isinstance(antigo, dict):
+        return novo, []
+    resultado = dict(novo)
+    preservados = []
+    for campo, valor_antigo in antigo.items():
+        if campo in CAMPOS_NAO_PRESERVAVEIS:
+            continue
+        if campo not in resultado:
+            resultado[campo] = valor_antigo
+            preservados.append(campo)
+        elif _vazio(resultado[campo]) and not _vazio(valor_antigo):
+            resultado[campo] = valor_antigo
+            preservados.append(campo)
+
+    # produtos: preserva cada item anterior quando o novo nao o recupera
+    antigos_prod = antigo.get("produtos")
+    novos_prod = resultado.get("produtos")
+    if isinstance(antigos_prod, list) and antigos_prod:
+        if not isinstance(novos_prod, list) or len(novos_prod) < len(antigos_prod):
+            if not novos_prod:
+                resultado["produtos"] = antigos_prod
+                preservados.append("produtos")
+            else:
+                resultado["produtos_anteriores"] = antigos_prod
+                preservados.append("produtos_anteriores")
+
+    alteracoes = []
+    historico = list(antigo.get("historico") or [])
+    if antigo.get("chave_de_acesso") != novo.get("chave_de_acesso"):
+        alteracoes.append(
+            f"chave {antigo.get('chave_de_acesso')} -> "
+            f"{novo.get('chave_de_acesso')}")
+        historico.append({
+            "chave_anterior": antigo.get("chave_de_acesso"),
+            "chave_nova": novo.get("chave_de_acesso"),
+            "motivo": "nova extracao com validacao cruzada da chave"})
+        # a chave anterior NAO e apagada: fica registrada como candidata legada
+        antiga = antigo.get("chave_de_acesso")
+        if antiga:
+            candidatos = list(resultado.get("chave_candidatos") or [])
+            candidatos.append({
+                "chave": antiga, "dv_valido": None, "confirmada": False,
+                "score": None, "legado": True,
+                "metodo": "chave da extracao anterior (nao confirmada)"})
+            resultado["chave_candidatos"] = candidatos
+    if preservados:
+        resultado["campos_preservados"] = sorted(set(
+            list(antigo.get("campos_preservados") or []) + preservados))
+        resultado["alertas"] = list(resultado.get("alertas") or []) + [
+            "campos preservados de extracao anterior: "
+            + ", ".join(sorted(set(preservados)))]
+        resultado["revisao_manual"] = True
+    if historico:
+        resultado["historico"] = historico
+    return resultado, alteracoes
+
+
+# ---------------------------------------------------------------------------
+# Processamento de um PDF (Etapas A a F)
+# ---------------------------------------------------------------------------
+
+def _reler_chave(caminho, itens, info, engine, dpi):
+    """Nova leitura ampliada da faixa da chave + revalidacao (Etapa A/F).
+
+    So e tentada quando a chave NAO foi confirmada e o texto veio de OCR. A
+    decisao continua sendo do validador: os novos digitos precisam passar no DV
+    E conferir com CNPJ/numero/serie/UF/data do documento.
+    """
+    faixas = info.get("_faixas_chave") or []
+    if not faixas or engine is None:
+        return info
+    f = faixas[0]
+    try:
+        novos = reler_regiao(caminho, f["pagina"], f["y"] - 60, f["y"] + 60,
+                             engine, dpi=dpi)
+    except Exception as erro:  # noqa: BLE001
+        log.warning("%s | falha na nova leitura da chave: %s",
+                    info.get("arquivo"), erro)
+        return info
+    if not novos:
+        return info
+    itens2 = [e for e in itens
+              if not (e["pagina"] == f["pagina"]
+                      and abs(e["y"] - f["y"]) <= 70)] + novos
+    ctx = montar_contexto(cnpjs=cnpjs_do_texto(itens),
+                          numero=info.get("numero_nota"),
+                          serie=info.get("serie"),
+                          data_emissao=info.get("data_emissao"),
+                          uf_emitente=(info.get("emitente") or {}).get("uf"))
+    res = escolher_chave(itens2, ctx)
+    if not (res["chave"] and res["valida"]):
+        info["alertas"] = list(info.get("alertas") or []) + [
+            "nova leitura ampliada da faixa da chave nao confirmou a chave"]
+        return info
+    dec = decompor_chave(res["chave"])
+    info["chave_de_acesso"] = res["chave"]
+    info["chave_valida"] = True
+    info["chave_metodo"] = ("nova leitura ampliada da faixa da chave ("
+                            + str(res.get("metodo")) + ")")
+    info["chave_confianca"] = res.get("confianca")
+    info["chave_candidatos"] = [
+        {"chave": c["chave"], "dv_valido": bool(c["checks"].get("dv")),
+         "confirmada": bool(c["valida"]), "score": c["score"],
+         "metodo": c.get("metodo"), "checks": c.get("checks"),
+         "motivos": c.get("motivos")}
+        for c in res["candidatos"][:6]]
+    info["chave_uf"] = dec["uf"]
+    info["chave_cnpj_emitente"] = dec["cnpj"]
+    info["alertas"] = [a for a in info.get("alertas") or []
+                       if "chave" not in a.lower()]
+    bruto = (info.get("_auditoria_bruta") or {}).get("chave_de_acesso")
+    if isinstance(bruto, dict):
+        bruto.update({"valor": res["chave"], "metodo": info["chave_metodo"],
+                      "confianca": res.get("confianca")})
+    log.info("%s | chave recuperada por nova leitura: %s",
+             info.get("arquivo"), res["chave"])
+    return info
+
+
+def processar_pdf(caminho, raiz, engine=None, dpi=DPI_REFERENCIA,
+                  tentar_reler=True):
+    """Processa um PDF: (info, chave_registro, chave_valida, motivo, revision)."""
+    rel = str(Path(caminho).relative_to(raiz))
     log.info("%s | inicio de extracao", rel)
 
-    # 1) tentar texto embebido
-    itens = None
-    origem = "texto"
-    try:
-        itens = ler_paginas_texto(caminho)
-    except Exception:
-        pass
-
-    # 2) se nao ha texto, OCR
-    if not itens:
-        origem = "ocr"
-        try:
-            itens = ler_paginas_ocr(caminho, engine, dpi)
-        except Exception:
-            itens = None
-
+    itens, origem, diag_leitura = ler_documento(caminho, engine, dpi)
     if not itens:
         log.warning("%s | nao foi possivel extrair texto nem OCR do PDF", rel)
-        return None, None, False, "nao foi possibil extrair texto nem OCR do PDF", []
+        return (None, None, False,
+                "nao foi possivel extrair texto nem OCR do PDF", [])
+    log.info("%s | origem=%s itens=%d qualidade=%s", rel, origem, len(itens),
+             diag_leitura.get(origem))
 
-    log.info("%s | origem=%s itens=%d", rel, origem, len(itens))
-    chave, ok = extrair_chave_acesso(itens)
-    if not chave:
-        log.warning("%s | chave de acesso (44 digitos) NAO encontrada", rel)
-        return None, None, False, "nao foi encontrada a chave de acesso (44 digitos)", []
-
-    log.info("%s | chave=%s DV_valido=%s", rel, chave, ok)
-
-    # Mesmo con DV invalido, os datos (parciales) sao extraidos em vez de
-    # descartar o PDF: o campo status_extracao indica "completa" / "parcial"
-    info = extrair_infos(itens, rel)
+    hash_arquivo = hash_do_arquivo(caminho)
+    info = extrair_infos(itens, rel, dpi=dpi)
     info["origem_texto"] = origem
-    # ---- normalizacion numerica BR ('.' milhar, ',' decimal) ----
+    info["hash_arquivo"] = hash_arquivo
+    info["id_documento"] = f"{Path(rel).stem}-{str(hash_arquivo)[:12]}"
+    info["_diagnostico_leitura"] = diag_leitura
+
+    # ---- normalizacao numerica BR ('.' milhar, ',' decimal) --------------
     revision = normalizar_campos_numericos(info)
-    # Fallback: quando o campo 'valor da nota' sai ilegivel no OCR mas os
-    # totais dos produtos foram lidos, usa a soma (notas com 1 item).
     if not info.get("valor_da_nota"):
         totais = [p.get("valor_total") for p in (info.get("produtos") or [])
                   if isinstance(p.get("valor_total"), (int, float))]
         if len(totais) == 1:
             info["valor_da_nota"] = totais[0]
             log.info("%s | valor_da_nota recuperado do total do produto", rel)
-    status, motivo_parcial = avaliar_completude(info, ok)
+
+    # ---- Etapa F: consistencias cruzadas ---------------------------------
+    consistencia = validar_consistencia(info)
+    info["alertas"] = list(dict.fromkeys(
+        list(info.get("alertas") or []) + consistencia["alertas"]))
+    info["peso_estimado_kg"] = consistencia["peso_estimado_kg"]
+    info["alertas_por_item"] = consistencia["por_produto"]
+
+    # ---- recuperacao: nova leitura da faixa da chave ---------------------
+    if (tentar_reler and engine is not None and origem == "ocr"
+            and not info.get("chave_valida")):
+        info = _reler_chave(caminho, itens, info, engine, dpi)
+        if info.get("chave_valida"):
+            consistencia = validar_consistencia(info)
+            info["alertas"] = list(dict.fromkeys(
+                list(info.get("alertas") or []) + consistencia["alertas"]))
+            info["peso_estimado_kg"] = consistencia["peso_estimado_kg"]
+            info["alertas_por_item"] = consistencia["por_produto"]
+
+    # ---- status + revisao manual -----------------------------------------
+    status, motivo = avaliar_completude(info, info.get("chave_valida"))
     info["status_extracao"] = status
-    if motivo_parcial:
-        info["motivo_extracao_parcial"] = motivo_parcial
-        log.warning("%s | extracao PARCIAL -> %s", rel, motivo_parcial)
+    if motivo:
+        info["motivo_extracao_parcial"] = motivo
+        log.warning("%s | extracao PARCIAL -> %s", rel, motivo)
     else:
         log.info("%s | extracao COMPLETA", rel)
-    log.info("%s | produtos=%d status=%s", rel,
-             len(info.get("produtos") or []), status)
-    if not ok:
-        return (info, chave, False,
-                f"chave de acesso encontrada mas com digito verificador invalido: {chave}",
-                revision)
-    return info, chave, True, None, revision
+    info["revisao_manual"] = bool(info.get("alertas")) or any(
+        (p or {}).get("revisao_manual") for p in (info.get("produtos") or []))
 
+    # ---- auditoria + texto do OCR ----------------------------------------
+    montar_auditoria(info)
+    info.pop("_diagnostico_leitura", None)
+    ent = sorted(itens, key=lambda e: (e["pagina"], e["y"], e["x"]))
+    info["texto_ocr"] = "\n".join(
+        f"[p{e['pagina']} y={e['y']:.0f} x={e['x']:.0f}] {e['texto']}"
+        for e in ent)
+
+    chave_registro = chave_do_registro(info)
+    log.info("%s | registro=%s produtos=%d status=%s revisao=%s", rel,
+             chave_registro, len(info.get("produtos") or []), status,
+             info["revisao_manual"])
+    return (info, chave_registro, bool(info.get("chave_valida")), None,
+            revision)
+
+
+# ---------------------------------------------------------------------------
+# Linha de comando
+# ---------------------------------------------------------------------------
 
 def main(argv=None):
     try:
@@ -1850,15 +1372,18 @@ def main(argv=None):
     except Exception:
         pass
     parser = argparse.ArgumentParser(
-        description="Extrai chaves de acesso e informacao de notas fiscales (PDF -> JSON).")
+        description="Extrai chaves de acesso e informacao de notas fiscais "
+                    "(PDF -> JSON).")
     parser.add_argument("--raiz", default=None,
                         help="Pasta raiz a percorrer (por omissao: a do script).")
-    parser.add_argument("--json", dest="json_path", default="notas_fiscales.json",
-                        help="Arquivo JSON acumulador (por omissao: notas_fiscales.json).")
+    parser.add_argument("--json", dest="json_path",
+                        default="notas_fiscales.json",
+                        help="Arquivo JSON acumulador (por omissao: "
+                             "notas_fiscales.json).")
     parser.add_argument("--dpi", type=int, default=300,
-                        help="Resolucion para OCR (por omissao: 300).")
+                        help="Resolucao para OCR (por omissao: 300).")
     parser.add_argument("--so-novas", action="store_true",
-                        help="NAO atualizar chaves ja existentes no JSON.")
+                        help="NAO atualizar registros ja existentes no JSON.")
     parser.add_argument("--sem-ocr", action="store_true",
                         help="NAO usar OCR (so PDFs com texto embebido).")
     parser.add_argument("--log", dest="log_path", default=None,
@@ -1869,14 +1394,15 @@ def main(argv=None):
     configurar_log(args.log_path)
     log.info("==== INICIO DA EXTRACAO PDF->JSON ====")
 
-    raiz = Path(args.raiz).resolve() if args.raiz else Path(__file__).resolve().parent.parent
+    raiz = (Path(args.raiz).resolve() if args.raiz
+            else Path(__file__).resolve().parent.parent)
     json_path = Path(args.json_path)
     if not json_path.is_absolute():
         json_path = raiz / json_path
 
     pdfs = sorted(raiz.rglob("*.pdf"))
     print("=" * 78)
-    print(" EXTRACCAO DE NOTAS FISCAIS (PDF -> JSON)")
+    print(" EXTRACAO DE NOTAS FISCAIS (PDF -> JSON)")
     print(f" Raiz: {raiz}")
     print(f" JSON: {json_path}")
     print(f" PDFs encontrados: {len(pdfs)}")
@@ -1889,113 +1415,153 @@ def main(argv=None):
         return
 
     datos = carregar_json(json_path)
-    engine = None
-    if not args.sem_ocr:
-        engine = obter_engine_ocr()
+    engine = None if args.sem_ocr else obter_engine_ocr()
 
-    ins = actual = sin_cambio = parc = 0
-    fallos = []
-    parciales = []
-    revision_total = []
+    contadores = {"inseridas": 0, "atualizadas": 0, "sem_alteracao": 0,
+                  "parciais": 0, "falhas": 0}
+    fallos, parciales, revision_total, migrados = [], [], [], []
 
     for i, pdf in enumerate(pdfs, 1):
+        rel = str(pdf.relative_to(raiz))
         print("-" * 78)
-        print(f"[{i}/{len(pdfs)}] Processando: {pdf.relative_to(raiz)}")
+        print(f"[{i}/{len(pdfs)}] Processando: {rel}")
         try:
-            info, chave, ok, motivo, revision = processar_pdf(pdf, raiz, engine, args.dpi)
-        except Exception as e:
-            info = chave = ok = None
+            info, chave_reg, ok, motivo, revision = processar_pdf(
+                pdf, raiz, engine, args.dpi)
+        except Exception as e:  # noqa: BLE001
+            info = chave_reg = ok = None
             motivo = f"erro inesperado: {e}"
             revision = []
             traceback.print_exc()
-            log.error("%s | ERRO inesperado ao processar: %s", pdf.relative_to(raiz), e,
+            log.error("%s | ERRO inesperado ao processar: %s", rel, e,
                       exc_info=True)
 
-        if not chave:
-            fallos.append((str(pdf.relative_to(raiz)), motivo))
+        if not info:
+            fallos.append((rel, motivo))
+            contadores["falhas"] += 1
             print(f"    >> NAO foi possivel processar -> {motivo}")
-            log.error("%s | NAO processado -> %s", pdf.relative_to(raiz), motivo)
+            log.error("%s | NAO processado -> %s", rel, motivo)
             continue
-
         revision_total.extend(revision)
-
-        print(f"    >> Chave de acesso: {chave}")
-        print(f"    >> Chave valida (DV): {'SI' if ok else 'NAO'}")
-        status = info.get("status_extracao", "completa" if ok else "parcial")
-        print(f"    >> Status extracao: {status.upper()}")
-        if not ok:
-            print("    >> AVISO: DV invalido; serao guardados dados PARCIAIS")
-
-        ya_existia = chave in datos
-        if ya_existia and args.so_novas:
-            print("    >> A chave ja existe no JSON -> omitida (--so-novas)")
-            sin_cambio += 1
-            log.info("%s | chave ja existente -> omitida (--so-novas)", chave)
+        _relatar_nota(info, chave_reg, ok)
+        alvo = _persistir_nota(datos, info, chave_reg, json_path, args,
+                               contadores, parciales, migrados)
+        if alvo is None:
             continue
 
-        info_ant = datos.get(chave)
-        if info_ant == info:
-            datos[chave] = info
-            print("    >> OK: sem alteracao (informacao identica)")
-            sin_cambio += 1
-            log.info("%s | sem alteracao (informacao identica)", chave)
-        elif ya_existia:
-            datos[chave] = info
-            print("    >> OK: chave JA EXISTENTE -> ATUALIZADA")
-            actual += 1
-            log.info("%s | chave atualizada", chave)
-        else:
-            datos[chave] = info
-            print("    >> OK: chave NOVA -> INSERTADA")
-            ins += 1
-            log.info("%s | chave nova inserida", chave)
+    imprimir_resumo(pdfs, datos, contadores, fallos, parciales, migrados,
+                    json_path, raiz, revision_total)
 
-        if not ok:
-            parc += 1
-            parciales.append((str(pdf.relative_to(raiz)),
-                              info.get("motivo_extracao_parcial") or motivo))
 
-        salvar_json(datos, json_path)
-        print(f"    >> JSON salvado em {json_path}")
-        log.info("%s | JSON salvo em %s", pdf.relative_to(raiz), json_path)
+def _relatar_nota(info, chave_reg, ok):
+    """Imprime, para o console, o resumo de um registro extraido."""
+    print(f"    >> Registro no JSON : {chave_reg}")
+    print(f"    >> Chave de acesso  : {info.get('chave_de_acesso')}")
+    print(f"    >> Chave confirmada : {'SI' if ok else 'NAO'}"
+          f" (metodo: {info.get('chave_metodo')})")
+    print(f"    >> Status extracao  : "
+          f"{str(info.get('status_extracao')).upper()}")
+    print(f"    >> Produtos         : {len(info.get('produtos') or [])}")
+    for prod in info.get("produtos") or []:
+        print(f"         - {prod.get('descricao_original')}"
+              f" | {prod.get('nome_produto_normalizado')}"
+              f" | {prod.get('categoria')}/{prod.get('subcategoria')}"
+              f" | qtde={prod.get('quantidade')} {prod.get('unidade') or ''}")
+    if info.get("alertas"):
+        print(f"    >> Alertas ({len(info['alertas'])}): "
+              + " | ".join(info["alertas"]))
+    if not ok:
+        print("    >> AVISO: chave nao confirmada; dados guardados como "
+              "PARCIAIS (revisar)")
 
-    # ---- resumo final ----
+
+def _persistir_nota(datos, info, chave_reg, json_path, args, contadores,
+                    parciales, migrados):
+    """Grava o registro no JSON aplicando deduplicacao e preservacao de dados."""
+    alvo = procurar_registro(datos, info)
+    if args.so_novas and (alvo is not None or chave_reg in datos):
+        print("    >> Registro ja existe no JSON -> omitido (--so-novas)")
+        contadores["sem_alteracao"] += 1
+        log.info("%s | registro existente -> omitido (--so-novas)",
+                 info.get("arquivo"))
+        return False
+    antigo = datos.get(alvo) if alvo is not None else None
+    if antigo is None:
+        antigo = datos.get(chave_reg)
+    registro, alteracoes = fundir_registro(antigo, info)
+    sem_alteracao = (antigo is not None and registro == antigo)
+    datos[chave_reg] = registro
+    if alvo is not None and alvo != chave_reg:
+        datos.pop(alvo, None)
+        migrados.append((info.get("arquivo"), alvo, chave_reg))
+        print(f"    >> Registro MIGRADO: {alvo} -> {chave_reg}")
+        log.info("%s | registro migrado %s -> %s", info.get("arquivo"),
+                 alvo, chave_reg)
+    if sem_alteracao:
+        print("    >> OK: sem alteracao (informacao identica)")
+        contadores["sem_alteracao"] += 1
+    elif antigo is not None:
+        print("    >> OK: registro ATUALIZADO")
+        contadores["atualizadas"] += 1
+    else:
+        print("    >> OK: registro NOVO")
+        contadores["inseridas"] += 1
+    for alteracao in alteracoes:
+        print(f"       alteracao: {alteracao}")
+    if info.get("status_extracao") != "completa":
+        contadores["parciais"] += 1
+        parciales.append((info.get("arquivo"),
+                          info.get("motivo_extracao_parcial")))
+    salvar_json(datos, json_path)
+    print(f"    >> JSON salvado em {json_path}")
+    return True
+
+
+def imprimir_resumo(pdfs, datos, contadores, fallos, parciales, migrados,
+                    json_path, raiz, revision_total):
+    """Resumo final da execucao (console + log)."""
     print()
     print("=" * 78)
     print(" RESUMO FINAL")
     print("=" * 78)
-    print(f"  PDFs encontrados      : {len(pdfs)}")
-    print(f"  Chaves INSERTADAS     : {ins}")
-    print(f"  Chaves ACTUALIZADAS   : {actual}")
-    print(f"  Sem alteracao         : {sin_cambio}")
-    print(f"  Parciais (DV invalido): {parc}")
-    print(f"  Falhas / omitidas     : {len(fallos)}")
-    log.info("RESUMO: pdfs=%d inseridas=%d atualizadas=%d sem_alteracao=%d "
-             "parciais=%d falhas=%d",
-             len(pdfs), ins, actual, sin_cambio, parc, len(fallos))
+    print(f"  PDFs encontrados        : {len(pdfs)}")
+    print(f"  Registros NOVOS         : {contadores['inseridas']}")
+    print(f"  Registros ATUALIZADOS   : {contadores['atualizadas']}")
+    print(f"  Sem alteracao           : {contadores['sem_alteracao']}")
+    print(f"  Parciais (revisar)      : {contadores['parciais']}")
+    print(f"  Falhas / sem chave      : {contadores['falhas']}")
+    print(f"  Registros migrados      : {len(migrados)}")
+    log.info("RESUMO: pdfs=%d novos=%d atualizados=%d sem_alteracao=%d "
+             "parciais=%d falhas=%d migrados=%d",
+             len(pdfs), contadores["inseridas"], contadores["atualizadas"],
+             contadores["sem_alteracao"], contadores["parciais"],
+             contadores["falhas"], len(migrados))
+    if migrados:
+        print("-" * 78)
+        print(" Registros migrados (identificacao trocada sem perder dados):")
+        for arquivo, antigo_k, novo_k in migrados:
+            print(f"  - {arquivo}: {antigo_k} -> {novo_k}")
     if parciales:
         print("-" * 78)
-        print(" Detalhe de PDFs salvados PARCIALMENTE (status: parcial):")
-        for archivo, motivo in parciales:
-            print(f"  - {archivo}")
+        print(" Detalhe dos registros PARCIAIS (revisar):")
+        for arquivo, motivo in parciales:
+            print(f"  - {arquivo}")
             print(f"      motivo: {motivo}")
     if fallos:
         print("-" * 78)
-        print(" Detalhe de PDFs nao processados:")
-        for archivo, motivo in fallos:
-            print(f"  - {archivo}")
+        print(" Detalhe dos PDFs nao processados:")
+        for arquivo, motivo in fallos:
+            print(f"  - {arquivo}")
             print(f"      motivo: {motivo}")
     print("=" * 78)
-    print(f"JSON final: {json_path}  ({len(datos)} chaves de acesso)")
-    log.info("==== FIM DA EXTRACAO (JSON final: %s, %d chaves) ====",
+    print(f"JSON final: {json_path}  ({len(datos)} registros)")
+    log.info("==== FIM DA EXTRACAO (JSON final: %s, %d registros) ====",
              json_path, len(datos))
-
-    # ---- reporte de normalizacion numerica ----
     if revision_total:
         reporte_path = raiz / "reporte_normalizacion.txt"
         n_anom = generar_reporte(revision_total, reporte_path)
         print("-" * 78)
-        print(f" REPORTE DE NORMALIZACION NUMERICA: {reporte_path}")
+        print(f" REPORTE DE NORMALIZACAO NUMERICA: {reporte_path}")
         print(f"   Valores procesados : {len(revision_total)}")
         print(f"   Anomalias a revisar: {n_anom}")
 

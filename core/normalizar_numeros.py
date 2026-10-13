@@ -33,6 +33,7 @@ REG_TOKEN_NUM = re.compile(r"\d+(?:[.,]\d+)*")
 # Si el valor parseado queda fuera, se guarda None y se reporta.
 RANGOS_CAMPOS = {
     "valor_da_nota":  (0.0, 50_000_000.0),
+    "valor_total_dos_produtos": (0.0, 50_000_000.0),
     "peso_bruto":     (0.0, 10_000_000.0),
     "peso_liquido":   (0.0, 10_000_000.0),
     "quantidade":     (0.0, 1_000_000.0),
@@ -46,7 +47,8 @@ RANGOS_CAMPOS = {
 }
 
 # Campos numericos a nivel de nota y de producto.
-CAMPOS_NOTA = ["valor_da_nota", "peso_bruto", "peso_liquido"]
+CAMPOS_NOTA = ["valor_da_nota", "peso_bruto", "peso_liquido",
+               "valor_total_dos_produtos"]
 CAMPOS_PRODUCTO = ["quantidade", "valor_unitario", "desconto", "valor_total",
                    "bc_icms", "valor_icms", "valor_ipi", "aliquota"]
 
