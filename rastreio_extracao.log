@@ -5601,3 +5601,180 @@
 2026-10-13 12:10:06 | INFO     | 8647.pdf | extracao COMPLETA
 2026-10-13 12:10:06 | INFO     | 8647.pdf | registro=51220723704333000601550010000086471969573617 produtos=1 status=completa revisao=True
 2026-10-13 12:10:06 | INFO     | 8649.pdf | inicio de extracao
+2026-10-13 12:10:35 | INFO     | ==== INICIO DA EXTRACAO PDF->JSON ====
+2026-10-13 12:10:35 | INFO     | configuracao: raiz=C:\Users\MatheusMartinelli\OneDrive - Agrorobotica Fotonica Em Certificacoes Agroambientais\VERRA_Farmer\OS_050_Sementes Tropical\03_ENVIO_DE_DOCUMENTOS\2022\03_NOTAS_FISCAIS\NF_FERTILIZANTE\MAP json=C:\Users\MatheusMartinelli\OneDrive - Agrorobotica Fotonica Em Certificacoes Agroambientais\VERRA_Farmer\OS_050_Sementes Tropical\03_ENVIO_DE_DOCUMENTOS\2022\03_NOTAS_FISCAIS\NF_FERTILIZANTE\MAP\notas_fiscales.json pdfs=8
+2026-10-13 12:10:36 | INFO     | 8643.pdf | inicio de extracao
+2026-10-13 12:10:48 | INFO     | 8643.pdf | origem=ocr itens=171 qualidade={'suficiente': True, 'itens': 171, 'caracteres': 2634, 'rotulos': 5}
+2026-10-13 12:10:49 | INFO     | 8643.pdf | extraindo campos (itens=171)
+2026-10-13 12:10:49 | INFO     | peso: rotulo 'PESOBRUTO' (x=2015 y=1661) -> coluna de baixo '0' (dx=-118 dy=39)
+2026-10-13 12:10:49 | INFO     | peso_bruto: janela y=1496.2752075195312..1847.7091674804688 -> '0'
+2026-10-13 12:10:49 | INFO     | peso: rotulo 'PESOLIQUIDO' (x=2276 y=1660) -> coluna de baixo '37.000,000' (dx=50 dy=38)
+2026-10-13 12:10:49 | INFO     | peso_liquido: janela y=1496.2752075195312..1847.7091674804688 -> '37.000,000'
+2026-10-13 12:10:49 | INFO     | 8643.pdf | produtos identificados: 1
+2026-10-13 12:10:49 | INFO     | 8643.pdf | extracao COMPLETA
+2026-10-13 12:10:49 | INFO     | 8643.pdf | registro=51220723704333000601550010000086431283821809 produtos=1 status=completa revisao=True
+2026-10-13 12:10:49 | INFO     | 8645.pdf | inicio de extracao
+2026-10-13 12:11:04 | INFO     | 8645.pdf | origem=ocr itens=153 qualidade={'suficiente': True, 'itens': 153, 'caracteres': 2309, 'rotulos': 4}
+2026-10-13 12:11:04 | INFO     | 8645.pdf | extraindo campos (itens=153)
+2026-10-13 12:11:04 | INFO     | peso: rotulo 'PESO BRUTO' (x=2005 y=1334) -> coluna de baixo '0' (dx=-119 dy=40)
+2026-10-13 12:11:04 | INFO     | peso_bruto: janela y=1148.2736206054688..1500.5733032226562 -> '0'
+2026-10-13 12:11:04 | INFO     | peso: rotulo 'PESOLIQUIDO' (x=2268 y=1337) -> coluna de baixo '37.000,000' (dx=52 dy=38)
+2026-10-13 12:11:04 | INFO     | peso_liquido: janela y=1148.2736206054688..1500.5733032226562 -> '37.000,000'
+2026-10-13 12:11:04 | INFO     | 8645.pdf | produtos identificados: 1
+2026-10-13 12:11:04 | INFO     | 8645.pdf | extracao COMPLETA
+2026-10-13 12:11:04 | INFO     | 8645.pdf | registro=51220723704333000601550010000086451309928634 produtos=1 status=completa revisao=True
+2026-10-13 12:11:04 | INFO     | 8646.pdf | inicio de extracao
+2026-10-13 12:11:17 | INFO     | 8646.pdf | origem=ocr itens=156 qualidade={'suficiente': True, 'itens': 156, 'caracteres': 2347, 'rotulos': 4}
+2026-10-13 12:11:17 | INFO     | 8646.pdf | extraindo campos (itens=156)
+2026-10-13 12:11:17 | INFO     | peso: rotulo 'PESO BRUTO' (x=1999 y=1335) -> coluna de baixo '0' (dx=-118 dy=37)
+2026-10-13 12:11:17 | INFO     | peso_bruto: janela y=1140.4825439453125..1492.7822875976562 -> '0'
+2026-10-13 12:11:17 | INFO     | peso: rotulo 'PESOLIOUIDO' (x=2257 y=1338) -> coluna de baixo '37.000,000' (dx=57 dy=39)
+2026-10-13 12:11:17 | INFO     | peso_liquido: janela y=1140.4825439453125..1492.7822875976562 -> '37.000,000'
+2026-10-13 12:11:17 | INFO     | 8646.pdf | produtos identificados: 1
+2026-10-13 12:11:17 | INFO     | 8646.pdf | extracao COMPLETA
+2026-10-13 12:11:17 | INFO     | 8646.pdf | registro=51220723704333000601550010000086461530470545 produtos=1 status=completa revisao=True
+2026-10-13 12:11:17 | INFO     | 8647.pdf | inicio de extracao
+2026-10-13 12:11:31 | INFO     | 8647.pdf | origem=ocr itens=171 qualidade={'suficiente': True, 'itens': 171, 'caracteres': 2633, 'rotulos': 5}
+2026-10-13 12:11:31 | INFO     | 8647.pdf | extraindo campos (itens=171)
+2026-10-13 12:11:31 | INFO     | peso: rotulo 'PESO BRUTO' (x=2035 y=1666) -> coluna de baixo '0' (dx=-119 dy=40)
+2026-10-13 12:11:31 | INFO     | peso_bruto: janela y=1505.797607421875..1852.9031982421875 -> '0'
+2026-10-13 12:11:31 | INFO     | peso: rotulo 'PESO LIQUIDO' (x=2294 y=1665) -> coluna de baixo '36.000,00' (dx=43 dy=38)
+2026-10-13 12:11:31 | INFO     | peso_liquido: janela y=1505.797607421875..1852.9031982421875 -> '36.000,00'
+2026-10-13 12:11:31 | INFO     | 8647.pdf | produtos identificados: 1
+2026-10-13 12:11:31 | INFO     | 8647.pdf | extracao COMPLETA
+2026-10-13 12:11:31 | INFO     | 8647.pdf | registro=51220723704333000601550010000086471969573617 produtos=1 status=completa revisao=True
+2026-10-13 12:11:31 | INFO     | 8649.pdf | inicio de extracao
+2026-10-13 12:11:43 | INFO     | 8649.pdf | origem=ocr itens=165 qualidade={'suficiente': True, 'itens': 165, 'caracteres': 2606, 'rotulos': 5}
+2026-10-13 12:11:43 | INFO     | 8649.pdf | extraindo campos (itens=165)
+2026-10-13 12:11:43 | INFO     | peso: rotulo 'PESOBRUTO' (x=1992 y=1386) -> coluna de baixo '0' (dx=-117 dy=38)
+2026-10-13 12:11:43 | INFO     | peso_bruto: janela y=1162.1244506835938..1514.4241333007812 -> '0'
+2026-10-13 12:11:43 | INFO     | peso: rotulo 'PESOLIOUIDO' (x=2258 y=1395) -> coluna de baixo '37.000,000' (dx=56 dy=42)
+2026-10-13 12:11:43 | INFO     | peso_liquido: janela y=1162.1244506835938..1514.4241333007812 -> '37.000,000'
+2026-10-13 12:11:43 | INFO     | 8649.pdf | produtos identificados: 1
+2026-10-13 12:11:47 | WARNING  | 8649.pdf | extracao PARCIAL -> chave de acesso nao confirmada (DV e/ou campos)
+2026-10-13 12:11:47 | INFO     | 8649.pdf | registro=ARQ-8649-7e62b41394ad produtos=1 status=parcial revisao=True
+2026-10-13 12:11:47 | INFO     | 8662.pdf | inicio de extracao
+2026-10-13 12:11:56 | INFO     | 8662.pdf | origem=ocr itens=155 qualidade={'suficiente': True, 'itens': 155, 'caracteres': 2339, 'rotulos': 5}
+2026-10-13 12:11:56 | INFO     | 8662.pdf | extraindo campos (itens=155)
+2026-10-13 12:11:56 | INFO     | peso: rotulo 'PESO BRUTO' (x=2009 y=1327) -> coluna de baixo '0' (dx=-116 dy=38)
+2026-10-13 12:11:56 | INFO     | peso_bruto: janela y=1143.9452514648438..1500.5733032226562 -> '0'
+2026-10-13 12:11:56 | INFO     | peso: rotulo 'PESO LIOUIDO' (x=2271 y=1328) -> coluna de baixo '48.000,000' (dx=52 dy=37)
+2026-10-13 12:11:56 | INFO     | peso_liquido: janela y=1143.9452514648438..1500.5733032226562 -> '48.000,000'
+2026-10-13 12:11:56 | INFO     | 8662.pdf | produtos identificados: 1
+2026-10-13 12:11:56 | INFO     | 8662.pdf | extracao COMPLETA
+2026-10-13 12:11:56 | INFO     | 8662.pdf | registro=51220723704333000601550010000086621362784278 produtos=1 status=completa revisao=True
+2026-10-13 12:11:56 | INFO     | 8694.pdf | inicio de extracao
+2026-10-13 12:12:05 | INFO     | 8694.pdf | origem=ocr itens=170 qualidade={'suficiente': True, 'itens': 170, 'caracteres': 2622, 'rotulos': 5}
+2026-10-13 12:12:05 | INFO     | 8694.pdf | extraindo campos (itens=170)
+2026-10-13 12:12:05 | INFO     | peso: rotulo 'PESO BRUTO' (x=2010 y=1680) -> coluna de baixo '0' (dx=-117 dy=39)
+2026-10-13 12:12:05 | INFO     | peso_bruto: janela y=1505.797607421875..1855.5001831054688 -> '0'
+2026-10-13 12:12:05 | INFO     | peso: rotulo 'PESO LIQUIDO' (x=2270 y=1680) -> coluna de baixo '32.000,000' (dx=53 dy=39)
+2026-10-13 12:12:05 | INFO     | peso_liquido: janela y=1505.797607421875..1855.5001831054688 -> '32.000,000'
+2026-10-13 12:12:05 | INFO     | 8694.pdf | produtos identificados: 1
+2026-10-13 12:12:05 | INFO     | 8694.pdf | extracao COMPLETA
+2026-10-13 12:12:05 | INFO     | 8694.pdf | registro=51220823704333000601550010000086941339615756 produtos=1 status=completa revisao=True
+2026-10-13 12:12:05 | INFO     | 8696.pdf | inicio de extracao
+2026-10-13 13:35:53 | INFO     | ==== PIPELINE NF_reader | pasta=C:\Users\MatheusMartinelli\OneDrive - Agrorobotica Fotonica Em Certificacoes Agroambientais\VERRA_Farmer\OS_050_Sementes Tropical\03_ENVIO_DE_DOCUMENTOS\2022\03_NOTAS_FISCAIS\NF_FERTILIZANTE\MAP
+2026-10-13 13:35:53 | INFO     | pipeline | PDFs=8 OCR=True incluir_ocr_csv=False dpi=300 apenas_adicionar=True
+2026-10-13 13:35:53 | INFO     | pipeline | filtro de campos (12): ['chave_de_acesso', 'arquivo', 'numero_nota', 'data_emissao', 'data_entrada_saida', 'valor_da_nota', 'peso_bruto', 'peso_liquido', 'volume_litros', 'produto_item', 'produto_codigo', 'produto_descricao']
+2026-10-13 13:35:53 | INFO     | pipeline | JSON existente: C:\Users\MatheusMartinelli\OneDrive - Agrorobotica Fotonica Em Certificacoes Agroambientais\VERRA_Farmer\OS_050_Sementes Tropical\03_ENVIO_DE_DOCUMENTOS\2022\03_NOTAS_FISCAIS\NF_FERTILIZANTE\MAP\notas_fiscais.json (chaves=0)
+2026-10-13 13:35:55 | INFO     | pipeline | motor OCR inicializado
+2026-10-13 13:35:55 | INFO     | pipeline | [1/8] processando 8643.pdf
+2026-10-13 13:35:55 | INFO     | 8643.pdf | inicio de extracao
+2026-10-13 13:36:04 | INFO     | 8643.pdf | origem=ocr itens=171 qualidade={'suficiente': True, 'itens': 171, 'caracteres': 2634, 'rotulos': 5}
+2026-10-13 13:36:04 | INFO     | 8643.pdf | extraindo campos (itens=171)
+2026-10-13 13:36:04 | INFO     | peso: rotulo 'PESOBRUTO' (x=2015 y=1661) -> coluna de baixo '0' (dx=-118 dy=39)
+2026-10-13 13:36:04 | INFO     | peso_bruto: janela y=1496.2752075195312..1847.7091674804688 -> '0'
+2026-10-13 13:36:04 | INFO     | peso: rotulo 'PESOLIQUIDO' (x=2276 y=1660) -> coluna de baixo '37.000,000' (dx=50 dy=38)
+2026-10-13 13:36:04 | INFO     | peso_liquido: janela y=1496.2752075195312..1847.7091674804688 -> '37.000,000'
+2026-10-13 13:36:04 | INFO     | 8643.pdf | produtos identificados: 1
+2026-10-13 13:36:04 | INFO     | 8643.pdf | extracao COMPLETA
+2026-10-13 13:36:04 | INFO     | 8643.pdf | registro=51220723704333000601550010000086431283821809 produtos=1 status=completa revisao=True
+2026-10-13 13:36:04 | INFO     | pipeline | 8643.pdf | chave 51220723704333000601550010000086431283821809 INSERTADA
+2026-10-13 13:36:04 | INFO     | pipeline | [2/8] processando 8645.pdf
+2026-10-13 13:36:04 | INFO     | 8645.pdf | inicio de extracao
+2026-10-13 13:36:12 | INFO     | 8645.pdf | origem=ocr itens=153 qualidade={'suficiente': True, 'itens': 153, 'caracteres': 2309, 'rotulos': 4}
+2026-10-13 13:36:12 | INFO     | 8645.pdf | extraindo campos (itens=153)
+2026-10-13 13:36:12 | INFO     | peso: rotulo 'PESO BRUTO' (x=2005 y=1334) -> coluna de baixo '0' (dx=-119 dy=40)
+2026-10-13 13:36:12 | INFO     | peso_bruto: janela y=1148.2736206054688..1500.5733032226562 -> '0'
+2026-10-13 13:36:12 | INFO     | peso: rotulo 'PESOLIQUIDO' (x=2268 y=1337) -> coluna de baixo '37.000,000' (dx=52 dy=38)
+2026-10-13 13:36:12 | INFO     | peso_liquido: janela y=1148.2736206054688..1500.5733032226562 -> '37.000,000'
+2026-10-13 13:36:12 | INFO     | 8645.pdf | produtos identificados: 1
+2026-10-13 13:36:12 | INFO     | 8645.pdf | extracao COMPLETA
+2026-10-13 13:36:12 | INFO     | 8645.pdf | registro=51220723704333000601550010000086451309928634 produtos=1 status=completa revisao=True
+2026-10-13 13:36:12 | INFO     | pipeline | 8645.pdf | chave 51220723704333000601550010000086451309928634 INSERTADA
+2026-10-13 13:36:12 | INFO     | pipeline | [3/8] processando 8646.pdf
+2026-10-13 13:36:12 | INFO     | 8646.pdf | inicio de extracao
+2026-10-13 13:36:20 | INFO     | 8646.pdf | origem=ocr itens=156 qualidade={'suficiente': True, 'itens': 156, 'caracteres': 2347, 'rotulos': 4}
+2026-10-13 13:36:20 | INFO     | 8646.pdf | extraindo campos (itens=156)
+2026-10-13 13:36:20 | INFO     | peso: rotulo 'PESO BRUTO' (x=1999 y=1335) -> coluna de baixo '0' (dx=-118 dy=37)
+2026-10-13 13:36:20 | INFO     | peso_bruto: janela y=1140.4825439453125..1492.7822875976562 -> '0'
+2026-10-13 13:36:20 | INFO     | peso: rotulo 'PESOLIOUIDO' (x=2257 y=1338) -> coluna de baixo '37.000,000' (dx=57 dy=39)
+2026-10-13 13:36:20 | INFO     | peso_liquido: janela y=1140.4825439453125..1492.7822875976562 -> '37.000,000'
+2026-10-13 13:36:20 | INFO     | 8646.pdf | produtos identificados: 1
+2026-10-13 13:36:20 | INFO     | 8646.pdf | extracao COMPLETA
+2026-10-13 13:36:20 | INFO     | 8646.pdf | registro=51220723704333000601550010000086461530470545 produtos=1 status=completa revisao=True
+2026-10-13 13:36:20 | INFO     | pipeline | 8646.pdf | chave 51220723704333000601550010000086461530470545 INSERTADA
+2026-10-13 13:36:20 | INFO     | pipeline | [4/8] processando 8647.pdf
+2026-10-13 13:36:20 | INFO     | 8647.pdf | inicio de extracao
+2026-10-13 13:36:28 | INFO     | 8647.pdf | origem=ocr itens=171 qualidade={'suficiente': True, 'itens': 171, 'caracteres': 2633, 'rotulos': 5}
+2026-10-13 13:36:28 | INFO     | 8647.pdf | extraindo campos (itens=171)
+2026-10-13 13:36:28 | INFO     | peso: rotulo 'PESO BRUTO' (x=2035 y=1666) -> coluna de baixo '0' (dx=-119 dy=40)
+2026-10-13 13:36:28 | INFO     | peso_bruto: janela y=1505.797607421875..1852.9031982421875 -> '0'
+2026-10-13 13:36:28 | INFO     | peso: rotulo 'PESO LIQUIDO' (x=2294 y=1665) -> coluna de baixo '36.000,00' (dx=43 dy=38)
+2026-10-13 13:36:28 | INFO     | peso_liquido: janela y=1505.797607421875..1852.9031982421875 -> '36.000,00'
+2026-10-13 13:36:28 | INFO     | 8647.pdf | produtos identificados: 1
+2026-10-13 13:36:28 | INFO     | 8647.pdf | extracao COMPLETA
+2026-10-13 13:36:28 | INFO     | 8647.pdf | registro=51220723704333000601550010000086471969573617 produtos=1 status=completa revisao=True
+2026-10-13 13:36:28 | INFO     | pipeline | 8647.pdf | chave 51220723704333000601550010000086471969573617 INSERTADA
+2026-10-13 13:36:28 | INFO     | pipeline | [5/8] processando 8649.pdf
+2026-10-13 13:36:28 | INFO     | 8649.pdf | inicio de extracao
+2026-10-13 13:36:35 | INFO     | 8649.pdf | origem=ocr itens=165 qualidade={'suficiente': True, 'itens': 165, 'caracteres': 2606, 'rotulos': 5}
+2026-10-13 13:36:35 | INFO     | 8649.pdf | extraindo campos (itens=165)
+2026-10-13 13:36:35 | INFO     | peso: rotulo 'PESOBRUTO' (x=1992 y=1386) -> coluna de baixo '0' (dx=-117 dy=38)
+2026-10-13 13:36:35 | INFO     | peso_bruto: janela y=1162.1244506835938..1514.4241333007812 -> '0'
+2026-10-13 13:36:35 | INFO     | peso: rotulo 'PESOLIOUIDO' (x=2258 y=1395) -> coluna de baixo '37.000,000' (dx=56 dy=42)
+2026-10-13 13:36:35 | INFO     | peso_liquido: janela y=1162.1244506835938..1514.4241333007812 -> '37.000,000'
+2026-10-13 13:36:35 | INFO     | 8649.pdf | produtos identificados: 1
+2026-10-13 13:36:38 | WARNING  | 8649.pdf | extracao PARCIAL -> chave de acesso nao confirmada (DV e/ou campos)
+2026-10-13 13:36:38 | INFO     | 8649.pdf | registro=ARQ-8649-7e62b41394ad produtos=1 status=parcial revisao=True
+2026-10-13 13:36:38 | INFO     | pipeline | 8649.pdf | chave ARQ-8649-7e62b41394ad INSERTADA
+2026-10-13 13:36:38 | WARNING  | pipeline | 8649.pdf | extracao PARCIAL (chave de acesso nao confirmada (DV e/ou campos))
+2026-10-13 13:36:38 | INFO     | pipeline | [6/8] processando 8662.pdf
+2026-10-13 13:36:38 | INFO     | 8662.pdf | inicio de extracao
+2026-10-13 13:36:45 | INFO     | 8662.pdf | origem=ocr itens=155 qualidade={'suficiente': True, 'itens': 155, 'caracteres': 2339, 'rotulos': 5}
+2026-10-13 13:36:45 | INFO     | 8662.pdf | extraindo campos (itens=155)
+2026-10-13 13:36:45 | INFO     | peso: rotulo 'PESO BRUTO' (x=2009 y=1327) -> coluna de baixo '0' (dx=-116 dy=38)
+2026-10-13 13:36:45 | INFO     | peso_bruto: janela y=1143.9452514648438..1500.5733032226562 -> '0'
+2026-10-13 13:36:45 | INFO     | peso: rotulo 'PESO LIOUIDO' (x=2271 y=1328) -> coluna de baixo '48.000,000' (dx=52 dy=37)
+2026-10-13 13:36:45 | INFO     | peso_liquido: janela y=1143.9452514648438..1500.5733032226562 -> '48.000,000'
+2026-10-13 13:36:45 | INFO     | 8662.pdf | produtos identificados: 1
+2026-10-13 13:36:45 | INFO     | 8662.pdf | extracao COMPLETA
+2026-10-13 13:36:45 | INFO     | 8662.pdf | registro=51220723704333000601550010000086621362784278 produtos=1 status=completa revisao=True
+2026-10-13 13:36:45 | INFO     | pipeline | 8662.pdf | chave 51220723704333000601550010000086621362784278 INSERTADA
+2026-10-13 13:36:45 | INFO     | pipeline | [7/8] processando 8694.pdf
+2026-10-13 13:36:45 | INFO     | 8694.pdf | inicio de extracao
+2026-10-13 13:36:53 | INFO     | 8694.pdf | origem=ocr itens=170 qualidade={'suficiente': True, 'itens': 170, 'caracteres': 2622, 'rotulos': 5}
+2026-10-13 13:36:53 | INFO     | 8694.pdf | extraindo campos (itens=170)
+2026-10-13 13:36:53 | INFO     | peso: rotulo 'PESO BRUTO' (x=2010 y=1680) -> coluna de baixo '0' (dx=-117 dy=39)
+2026-10-13 13:36:53 | INFO     | peso_bruto: janela y=1505.797607421875..1855.5001831054688 -> '0'
+2026-10-13 13:36:53 | INFO     | peso: rotulo 'PESO LIQUIDO' (x=2270 y=1680) -> coluna de baixo '32.000,000' (dx=53 dy=39)
+2026-10-13 13:36:53 | INFO     | peso_liquido: janela y=1505.797607421875..1855.5001831054688 -> '32.000,000'
+2026-10-13 13:36:53 | INFO     | 8694.pdf | produtos identificados: 1
+2026-10-13 13:36:53 | INFO     | 8694.pdf | extracao COMPLETA
+2026-10-13 13:36:53 | INFO     | 8694.pdf | registro=51220823704333000601550010000086941339615756 produtos=1 status=completa revisao=True
+2026-10-13 13:36:53 | INFO     | pipeline | 8694.pdf | chave 51220823704333000601550010000086941339615756 INSERTADA
+2026-10-13 13:36:53 | INFO     | pipeline | [8/8] processando 8696.pdf
+2026-10-13 13:36:53 | INFO     | 8696.pdf | inicio de extracao
+2026-10-13 13:37:01 | INFO     | 8696.pdf | origem=ocr itens=158 qualidade={'suficiente': True, 'itens': 158, 'caracteres': 2476, 'rotulos': 4}
+2026-10-13 13:37:01 | INFO     | 8696.pdf | extraindo campos (itens=158)
+2026-10-13 13:37:01 | INFO     | peso: rotulo 'PESO BRUTO' (x=2009 y=1260) -> coluna de baixo '0' (dx=-115 dy=40)
+2026-10-13 13:37:01 | INFO     | peso_bruto: janela y=1084.2136840820312..1426.125244140625 -> '0'
+2026-10-13 13:37:01 | INFO     | peso: rotulo 'PESOLIQUIDO' (x=2258 y=1262) -> coluna de baixo '36.000,000' (dx=53 dy=39)
+2026-10-13 13:37:01 | INFO     | peso_liquido: janela y=1084.2136840820312..1426.125244140625 -> '36.000,000'
+2026-10-13 13:37:01 | INFO     | 8696.pdf | produtos identificados: 1
+2026-10-13 13:37:01 | INFO     | 8696.pdf | extracao COMPLETA
+2026-10-13 13:37:01 | INFO     | 8696.pdf | registro=51220823704333000601550010000086961991321798 produtos=1 status=completa revisao=True
+2026-10-13 13:37:01 | INFO     | pipeline | 8696.pdf | chave 51220823704333000601550010000086961991321798 INSERTADA
+2026-10-13 13:37:01 | INFO     | pipeline | RESULTADO: pdfs=8 inseridas=8 atualizadas=0 parciais=1 falhas=0 antes=0 depois=8 duracao=66.0s
+2026-10-13 13:37:01 | INFO     | pipeline | JSON=C:\Users\MatheusMartinelli\OneDrive - Agrorobotica Fotonica Em Certificacoes Agroambientais\VERRA_Farmer\OS_050_Sementes Tropical\03_ENVIO_DE_DOCUMENTOS\2022\03_NOTAS_FISCAIS\NF_FERTILIZANTE\MAP\notas_fiscais.json CSV=C:\Users\MatheusMartinelli\OneDrive - Agrorobotica Fotonica Em Certificacoes Agroambientais\VERRA_Farmer\OS_050_Sementes Tropical\03_ENVIO_DE_DOCUMENTOS\2022\03_NOTAS_FISCAIS\NF_FERTILIZANTE\MAP\notas_fiscais.csv
