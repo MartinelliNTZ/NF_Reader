@@ -221,6 +221,38 @@ def primer_numero(texto):
         if v is not None:
             return v
     return None
+def _interpretar_decimal_final(token):
+    """Leitura ALTERNATIVA: o ULTIMO separador e o decimal (os outros, milhar).
+
+    O OCR costuma trocar a virgula decimal por ponto: o peso '48.000,000'
+    chega como '48.000.000', que na regra normal vale 48 000 000 (milhar) - um
+    peso absurdo para "48 toneladas". Reinterpretado com o ultimo separador
+    como decimal, volta a ser 48 000,000. So e aplicada para RESGATAR um valor
+    que ficou fora do rango plausivel; a leitura normal nunca e sobrescrita.
+    """
+    if not isinstance(token, str):
+        return None
+    s = _limpiar(token)
+    if not s or not re.fullmatch(r"\d[\d.,]*", s):
+        return None
+    if s.count(".") + s.count(",") < 2:
+        return None
+    i = max(s.rfind("."), s.rfind(","))
+    sep_dec = s[i]
+    entera, dec = s[:i], s[i + 1:]
+    # o separador de MILHAR e o que aparece na parte inteira (pode ser o MESMO
+    # tipo do decimal, ex.: '48.000.000' -> inteira '48.000' com '.' de milhar)
+    if "." in entera:
+        sep_mil = "."
+    elif "," in entera:
+        sep_mil = ","
+    else:
+        sep_mil = sep_dec
+    if not dec.isdigit() or not _grupos_milhar_ok(entera, sep_mil):
+        return None
+    return _construir(entera, dec, sep_dec)
+
+
 # ---------------------------------------------------------------------------
 # Normalizacion de campos de la nota / producto + registros de revision
 # ---------------------------------------------------------------------------
@@ -248,6 +280,15 @@ def normalizar_campo_valor(crudo, campo):
             return None, STATUS_NO_PARS, motivo
     lim = RANGOS_CAMPOS.get(campo)
     if lim and not (lim[0] <= num <= lim[1]):
+        # valor fora do rango plausivel: pode ser a virgula decimal lida como
+        # ponto ('48.000,000' -> '48.000.000'). Tenta a leitura alternativa;
+        # se ela couber no rango, adota-se o valor (com a procedencia no
+        # motivo). Nenhum digito e inventado - muda so a posicao do decimal.
+        alt = _interpretar_decimal_final(crudo)
+        if alt is not None and lim[0] <= alt <= lim[1]:
+            return alt, STATUS_LIMPIO, (
+                f"separador decimal lido como ponto: valor original {num} "
+                f"fora do rango [{lim[0]}, {lim[1]}] -> {alt}")
         return None, STATUS_FUERA, (
             f"valor {num} fuera del rango plausible [{lim[0]}, {lim[1]}] "
             f"para '{campo}'")

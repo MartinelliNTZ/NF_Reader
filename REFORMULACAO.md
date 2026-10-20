@@ -511,3 +511,40 @@ descrição completa (incluindo "Granulado") em todos eles.
 
 
 
+
+---
+
+## 6. Rodada de melhorias complementar (chaves, pesos, datas e tabela)
+
+Esta seção documenta a segunda rodada, feita a partir do **relatório de
+normalização da varredura completa** (70 PDFs de
+`2022/03_NOTAS_FISCAIS`, fertilizantes CALCÁRIO/KCL/MAP + rações + energia).
+O relatório apontava **18 valores numéricos em revisão manual**, que se
+decomponham em exatamente dois problemas:
+
+| # | Sintoma no relatório | Causa identificada | Correção |
+|---|---|---|---|
+| 1 | 9 valores `fuera_rango` em `peso_bruto`/`peso_liquido` (ex.: `'48.000.000'`) | o OCR trocou a **vírgula decimal por ponto**: `48.000,000` (48 t) chegou como `48.000.000`, que na regra pt-BR vale 48 000 000 kg — fora do rango e **descartado**. | `normalizar_numeros._interpretar_decimal_final()`: quando o valor fica **fora do rango plausível**, tenta a leitura com o **último separador como decimal**. Nenhum dígito é inventado — só muda a posição do decimal. |
+| 2 | 9 valores `no_parseable` em `valor_ipi`/`aliquota` (ex.: `'0,0017,000,00'`) | o OCR **colou as duas últimas células** da linha (VALOR DO IPI `0,00` + ALIQUOTA `17,00`). | `tabela_produtos.recuperar_celulas_fiscais_coladas()`: separa a célula **apenas** quando um único grupo numérico do token é igual à **alíquota implícita do item** (`100 × valor ICMS / base ICMS`) — duas colunas independentes como testemunha. |
+| 3 | 61 notas com **0 itens** (CALCÁRIO/KCL) | o cabeçalho da coluna DESCRIÇÃO (`DESCRICAO DOS PRODUTOS E SERVICOS`, 25–35 letras, ainda deformado pelo OCR) estourava o corte de 24 caracteres e a tabela ficava **sem coluna de descrição**; sem descrição, nenhum item é criado. | `classificar_rotulo_coluna()` reconhece a DESCRIÇÃO **pelo prefixo** antes do corte de tamanho (com variantes exatas testadas antes, para `DESCONTO` continuar sendo desconto); `inferir_colunas_por_dados()` ancora a descrição no **token alfabético mais longo** da região quando o rótulo é ilegível. |
+| 4 | chave ausente quando o OCR não lê **nenhuma** faixa longa | `_reler_chave()` só era tentado quando já existia uma faixa de 30+ dígitos; sem faixa, abortava antes de reler. | `_reler_chave()` agora ancora a nova leitura ampliada no rótulo **CHAVE DE ACESSO** (e, na falta dele, na faixa superior da página) e só aceita a chave que passa no DV **e** confere com CNPJ/número/série/UF/data. |
+
+### 6.1 Princípio mantido
+
+Nada é adivinhado: a reinterpretação do decimal muda só a vírgula de lugar, a
+separação das células fiscais exige a alíquota confirmada por
+`valor ICMS / base ICMS`, e a nova leitura da chave continua sendo validada
+pelo dígito verificador **e** pela confirmação cruzada dos demais campos. Sem
+evidência, o campo permanece nulo e a nota é sinalizada como `parcial`.
+
+### 6.2 Testes acrescentados
+
+`python tests/run_tests.py` → **71 testes OK**. Novos casos:
+
+* `tests/test_normalizar_numeros.py` — convenção pt-BR, recusa de textos com
+  várias células e **resgate** de `'48.000.000' → 48000.0` (peso);
+* `tests/test_tabela_produtos.py` — `test_cabecalho_descricao_longo_e_deformado`,
+  `test_tabela_com_cabecalho_descricao_longo`,
+  `test_celula_fiscal_colada_e_recuperada` e
+  `test_celula_fiscal_colada_sem_testemunha_nao_e_mexida`.
+

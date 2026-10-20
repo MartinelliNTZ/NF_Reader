@@ -16,6 +16,7 @@ from tests.util_testes import (carregar_fixtures, item, itens_de_texto_ocr,
                                produtos_da_nota)
 from core.tabela_produtos import (classificar_rotulo_coluna,
                                   extrair_produtos_do_documento,
+                                  recuperar_celulas_fiscais_coladas,
                                   regiao_produtos)
 
 # ---------------------------------------------------------------------------
@@ -141,6 +142,78 @@ class TestTabelaSintetica(unittest.TestCase):
             self.assertEqual(classificar_rotulo_coluna(texto), esperado, texto)
         for texto in ("1234", "ICMSIPI", "Lote:IMP197022-Qtde:37:"):
             self.assertIsNone(classificar_rotulo_coluna(texto), texto)
+
+    def test_cabecalho_descricao_longo_e_deformado(self):
+        """O cabecalho da coluna mais larga do DANFE tem 25-35 letras.
+
+        Sem reconhece-lo a tabela fica sem coluna de descricao e nenhum item e
+        criado (era o caso dos DANFEs de CALCARIO/KCL).
+        """
+        for texto in ("DESCRICAODOSPRODUTOSESERVICOS",
+                      "DESCRICAODOSPRODUTOS",
+                      "DSCRRCAODOSPREIOSSI RXRC S",
+                      "DESCRICAOPRODUTOSESERVICOS",
+                      "DESCRICAO"):
+            self.assertEqual(classificar_rotulo_coluna(texto), "descricao",
+                             texto)
+        # 'DESCONTO' comeca com 'desc' mas continua sendo desconto
+        self.assertEqual(classificar_rotulo_coluna("DESCONTO"), "desconto")
+        self.assertEqual(classificar_rotulo_coluna("DESC"), "desconto")
+
+    def test_tabela_com_cabecalho_descricao_longo(self):
+        itens = tabela_sintetica([MAP_LINHA])
+        for e in itens:
+            if e["texto"] == "DESCRICAODOPRODUTO":
+                e["texto"] = "DESCRICAODOSPRODUTOSESERVICOS"
+        prods = extrair_produtos_do_documento(itens)
+        self.assertEqual(len(prods), 1)
+        self.assertIn("FosfatoMonoamonico", prods[0]["descricao"])
+
+    def test_descricao_inferida_com_cabecalho_ilegivel(self):
+        """Cabecalho destruido ('DISCRKAOOSPR...'): a coluna de descricao e
+        ancorada na primeira linha e o item deixa de ser perdido - mas o
+        proprio token do cabecalho NAO pode virar um produto falso."""
+        itens = [
+            item("DADOSDOPRODUTO/SERVICOS", 300.0, 1390.0),
+            item("DISCRKAOOSPR IOSSIRXCS", 424.0, 1420.0),
+            item("NCM", 900.0, 1420.0),
+            item("CFOP", 1140.0, 1420.0),
+            item("UND", 1240.0, 1420.0),
+            item("QTDE", 1360.0, 1420.0),
+            item("VLRUNIT", 1490.0, 1420.0),
+            item("VLRTOTAL", 1730.0, 1420.0),
+            item("CLORETOPOTASSIO60K20GRANULA", 452.0, 1450.0),
+            item("31042000", 900.0, 1450.0),
+            item("5102", 1140.0, 1450.0),
+            item("TN", 1240.0, 1450.0),
+            item("48,0000", 1360.0, 1450.0),
+            item("4.867,26", 1490.0, 1450.0),
+            item("233.628,86", 1730.0, 1450.0),
+            item("DADOSADICIONAIS", 300.0, 1500.0),
+        ]
+        prods = extrair_produtos_do_documento(itens)
+        self.assertEqual(len(prods), 1, prods)
+        self.assertIn("CLORETOPOTASSIO", prods[0]["descricao"])
+        self.assertEqual(prods[0]["unidade"], "TN")
+        self.assertEqual(prods[0]["quantidade"], "48,0000")
+        self.assertEqual(prods[0]["valor_total"], "233.628,86")
+
+    def test_celula_fiscal_colada_e_recuperada(self):
+        """OCR colado 'VALOR IPI + ALIQUOTA' -> separado pela aliquota do ICMS."""
+        prod = {"bc_icms": "12.664,37", "valor_icms": "2.152,94",
+                "valor_ipi": None, "aliquota": "0,0017,000,00"}
+        self.assertTrue(recuperar_celulas_fiscais_coladas(prod))
+        self.assertEqual(prod["aliquota"], "17,00")
+        self.assertEqual(prod["valor_ipi"], "0,00")
+        self.assertTrue(any("separada" in a for a in prod["alertas"]))
+
+    def test_celula_fiscal_colada_sem_testemunha_nao_e_mexida(self):
+        """Sem base/valor de ICMS nao ha como confirmar: nada e adivinhado."""
+        prod = {"bc_icms": None, "valor_icms": None, "valor_ipi": None,
+                "aliquota": "0,0017,000", "alertas": []}
+        self.assertFalse(recuperar_celulas_fiscais_coladas(prod))
+        self.assertEqual(prod["aliquota"], "0,0017,000")
+        self.assertIsNone(prod["valor_ipi"])
 
     def test_descricao_na_mesma_linha_e_na_linha_seguinte(self):
         for y_continuacao in (1432.0, 1455.0):

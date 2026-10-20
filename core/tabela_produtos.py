@@ -229,18 +229,34 @@ _VARIANTES_ORDENADAS = sorted(_VARIANTE_PARA_CAMPO.items(),
 
 TAMANHO_MAX_ROTULO = 24
 
+# A coluna mais larga do DANFE e a DESCRICAO. O cabecalho dela costuma ter de
+# 25 a 35 letras ("DESCRICAO DOS PRODUTOS E SERVICOS") e o OCR ainda o deforma
+# muito ("DSCRRCAODOSPREIOSSI..."), passando do corte TAMANHO_MAX_ROTULO. Sem
+# reconhecer esse cabecalho a tabela ficava SEM coluna de descricao e nenhum
+# item era criado (era a causa dos DANFEs de CALCARIO/KCL sairem com 0 itens).
+# Por isso a descricao e reconhecida PELO PREFIXO, antes do corte por tamanho.
+_PREFIXOS_DESCRICAO = ("descricao", "descricaodos", "descricaoproduto",
+                       "descr", "dscr", "descri")
+
 
 def classificar_rotulo_coluna(texto):
     """Deduz a qual coluna pertence um ROTULO de cabecalho (ou None).
 
     Aceita variacoes deformadas pelo OCR por semelhanca (>= 0.82). Rotulos com
-    digitos ou longos demais sao recusados (nao sao cabecalho de coluna).
+    digitos ou longos demais sao recusados (nao sao cabecalho de coluna), com a
+    EXCECAO do cabecalho da DESCRICAO (longo por natureza), reconhecido pelo
+    prefixo. As variantes exatas sao testadas ANTES do prefixo para que
+    "DESCONTO" (que comeca com "desc") continue sendo desconto.
     """
     ct = compacto(texto)
-    if not ct or any(c.isdigit() for c in ct) or len(ct) > TAMANHO_MAX_ROTULO:
+    if not ct or any(c.isdigit() for c in ct):
         return None
     if ct in _VARIANTE_PARA_CAMPO:
         return _VARIANTE_PARA_CAMPO[ct]
+    if len(ct) >= 6 and any(ct.startswith(p) for p in _PREFIXOS_DESCRICAO):
+        return "descricao"
+    if len(ct) > TAMANHO_MAX_ROTULO:
+        return None
     if len(ct) < 4:
         return None
     melhor = None
@@ -426,6 +442,35 @@ def inferir_colunas_por_dados(regiao, colunas) -> list:
     """
     colunas = list(colunas)
     nomes = {c["nome"] for c in colunas}
+
+    # DESCRICAO: quando o OCR destroi o cabecalho a ponto de nenhum prefixo
+    # casar (ex.: 'DISCRKAOOSPR IOSSIRXCS'), a coluna e ancorada no TOKEN
+    # ALFABETICO MAIS LONGO da PRIMEIRA linha da tabela - no DANFE o cabecalho
+    # fica logo abaixo do titulo da secao e a descricao e, de longe, o texto
+    # mais longo do bloco. Sem essa coluna NENHUM item e criado.
+    if "descricao" not in nomes:
+        linhas = [ln for ln in agrupar_linhas(regiao)
+                  if not all(eh_rotulo_secao(e.get("texto")) for e in ln)]
+        candidatos = linhas[0] if linhas else []
+        escolhido = None
+        for e in sorted(candidatos, key=lambda t: (t.get("y", 0.0),
+                                                   t.get("x", 0.0))):
+            txt = str(e.get("texto") or "").strip()
+            ct = compacto(txt)
+            if len(ct) < 10 or any(c.isdigit() for c in txt):
+                continue
+            if classificar_rotulo_coluna(txt) or eh_rotulo_secao(txt):
+                continue
+            if escolhido is None or len(ct) > len(escolhido[1]):
+                escolhido = (e, ct)
+        if escolhido is not None:
+            colunas.append({"x": escolhido[0].get("x", 0.0),
+                            "y": escolhido[0].get("y", 0.0),
+                            "nome": "descricao", "texto": escolhido[0]["texto"],
+                            "inferida": True,
+                            "token_id": id(escolhido[0])})
+            nomes.add("descricao")
+
     for nome in ("unidade", "codigo", "ncm", "cfop", "origem_cst",
                  "quantidade", "valor_unitario"):
         if nome in nomes:
@@ -759,6 +804,65 @@ def _primeiro_por_padrao(texto, rx, corrige=False):
     return None
 
 
+def _aliquota_implicita(bc_icms, valor_icms):
+    """Aliquota (%) implicita no proprio item: 100 x valor ICMS / base ICMS.
+
+    Serve de TESTEMUNHA independente: se duas colunas diferentes (base e valor
+    do ICMS) apontam para a mesma aliquota, ela pode ser usada para separar uma
+    celula em que o OCR colou o VALOR DO IPI e a ALIQUOTA num unico token.
+    """
+    bc = normalizar_numero(bc_icms)
+    ic = normalizar_numero(valor_icms)
+    if bc is None or ic is None or bc <= 0:
+        return None
+    pct = 100.0 * ic / bc
+    return pct if 0.0 <= pct <= 100.0 else None
+
+
+def recuperar_celulas_fiscais_coladas(prod: dict) -> bool:
+    """Separa VALOR DO IPI + ALIQUOTA quando o OCR os colou numa celula so.
+
+    Em boa parte das notas deste lote a ultima celula numerica da linha chega
+    concatenada (ex.: ``'0,0017,000'`` = VLR IPI ``0,00`` + ALIQUOTA ``17,00``
+    lida como ``17.000``). Nada e adivinhado: a aliquota so e aceita quando
+    EXISTE UM UNICO grupo numerico do token igual a aliquota implicita do item
+    (100 x valor ICMS / base ICMS). Confirmada a aliquota, o primeiro grupo
+    numerico (zero) fica como VALOR DO IPI.
+
+    Devolve ``True`` quando a celula foi recuperada.
+    """
+    for campo, oposto in (("aliquota", "valor_ipi"),
+                          ("valor_ipi", "aliquota")):
+        cru = prod.get(campo)
+        if not isinstance(cru, str) or not cru.strip():
+            continue
+        if normalizar_numero(cru) is not None:
+            continue                       # o token ja e um numero valido
+        if prod.get(oposto) not in (None, ""):
+            continue                       # o outro campo ja tem valor lido
+        esperada = _aliquota_implicita(prod.get("bc_icms"),
+                                       prod.get("valor_icms"))
+        if esperada is None:
+            continue
+        grupos = re.findall(r"\d+", cru)
+        if len(grupos) < 2:
+            continue
+        alvo = int(round(esperada))
+        iguais = [g for g in grupos if int(g) == alvo]
+        if len(iguais) != 1:               # ambiguo -> nao se mexe
+            continue
+        ipi = normalizar_numero(grupos[0])
+        prod["aliquota"] = f"{esperada:.2f}".replace(".", ",")
+        prod["valor_ipi"] = (f"{ipi:.2f}".replace(".", ",")
+                             if ipi is not None else None)
+        prod.setdefault("alertas", []).append(
+            "celula fiscal separada: o OCR colou VALOR DO IPI e ALIQUOTA "
+            f"({cru!r}); aliquota confirmada por valor ICMS / base ICMS "
+            f"({esperada:.2f}%)")
+        return True
+    return False
+
+
 def montar_produto(bruto: dict, pagina=1) -> dict:
     """Transforma as celulas brutas de um item em um dict de produto."""
     cel = bruto.get("_cel") or {}
@@ -812,6 +916,9 @@ def montar_produto(bruto: dict, pagina=1) -> dict:
     prod["lote"] = bruto.get("lote")
     prod["registro_mapa"] = bruto.get("registro_mapa")
     prod["alertas"] = list(num["alertas"])
+    # o OCR costuma devolver a ultima celula da linha (VLR IPI + ALIQUOTA)
+    # concatenada: tenta separa-la usando a aliquota implicita do item
+    recuperar_celulas_fiscais_coladas(prod)
     prod["evidencia"] = {
         "pagina": pagina,
         "metodo": "tabela de produtos reconstruida por linhas/colunas",
@@ -853,6 +960,11 @@ def extrair_produtos(itens, y_ini, y_fim, pagina, dpi=300.0, largura=None,
     linhas = agrupar_linhas(regiao, tol, dpi)
     colunas, marcados = detectar_colunas(regiao)
     colunas = inferir_colunas_por_dados(regiao, colunas)
+    # a ancora inferida da DESCRICAO e o proprio token do cabecalho deformado:
+    # ele nao pode virar item (seria um produto inventado)
+    for c in colunas:
+        if c.get("inferida") and c["nome"] == "descricao" and c.get("token_id"):
+            marcados.add(c["token_id"])
     limite = distancia_maxima(colunas, largura) * 1.6
     diagnostico["tolerancia_linha"] = round(tol, 2)
     diagnostico["colunas"] = sorted(c["nome"] for c in colunas)

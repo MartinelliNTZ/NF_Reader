@@ -1228,61 +1228,80 @@ def fundir_registro(antigo, novo):
 # Processamento de um PDF (Etapas A a F)
 # ---------------------------------------------------------------------------
 
+ROTULOS_CHAVE_ACESSO = ("chavedeacesso", "chavedeaceso", "chavedacesso",
+                        "chaveacesso", "cnavedencesso", "chavedeacessao")
+
+
 def _reler_chave(caminho, itens, info, engine, dpi):
     """Nova leitura ampliada da faixa da chave + revalidacao (Etapa A/F).
 
     So e tentada quando a chave NAO foi confirmada e o texto veio de OCR. A
     decisao continua sendo do validador: os novos digitos precisam passar no DV
     E conferir com CNPJ/numero/serie/UF/data do documento.
+
+    Quando o OCR NAO leu nenhuma faixa longa (a chave inteira caiu), a nova
+    leitura e ancorada no rotulo 'CHAVE DE ACESSO' - e, na falta dele, na faixa
+    superior da pagina, onde a chave e impressa no DANFE.
     """
+    if engine is None:
+        return info
     faixas = info.get("_faixas_chave") or []
-    if not faixas or engine is None:
+    bandas = []
+    for f in faixas[:3]:
+        bandas.append((f["pagina"], f["y"]))
+    if not bandas:
+        rot = achar_rotulo(itens, ROTULOS_CHAVE_ACESSO)
+        if rot:
+            bandas.append((rot["pagina"], rot["y"]))
+        if itens:
+            bandas.append((sorted(itens, key=lambda t: t["y"])[0]["pagina"],
+                           360.0))
+    for pagina, y in bandas:
+        try:
+            novos = reler_regiao(caminho, pagina, y - 90, y + 90, engine,
+                                 dpi=dpi)
+        except Exception as erro:  # noqa: BLE001
+            log.warning("%s | falha na nova leitura da chave: %s",
+                        info.get("arquivo"), erro)
+            continue
+        if not novos:
+            continue
+        itens2 = [e for e in itens
+                  if not (e["pagina"] == pagina and abs(e["y"] - y) <= 110)]
+        itens2.extend(novos)
+        ctx = montar_contexto(cnpjs=cnpjs_do_texto(itens),
+                              numero=info.get("numero_nota"),
+                              serie=info.get("serie"),
+                              data_emissao=info.get("data_emissao"),
+                              uf_emitente=(info.get("emitente") or {}).get("uf"))
+        res = escolher_chave(itens2, ctx)
+        if not (res["chave"] and res["valida"]):
+            continue
+        dec = decompor_chave(res["chave"])
+        info["chave_de_acesso"] = res["chave"]
+        info["chave_valida"] = True
+        info["chave_metodo"] = ("nova leitura ampliada da faixa da chave ("
+                                + str(res.get("metodo")) + ")")
+        info["chave_confianca"] = res.get("confianca")
+        info["chave_candidatos"] = [
+            {"chave": c["chave"], "dv_valido": bool(c["checks"].get("dv")),
+             "confirmada": bool(c["valida"]), "score": c["score"],
+             "metodo": c.get("metodo"), "checks": c.get("checks"),
+             "motivos": c.get("motivos")}
+            for c in res["candidatos"][:6]]
+        info["chave_uf"] = dec["uf"]
+        info["chave_cnpj_emitente"] = dec["cnpj"]
+        info["alertas"] = [a for a in info.get("alertas") or []
+                           if "chave" not in a.lower()]
+        bruto = (info.get("_auditoria_bruta") or {}).get("chave_de_acesso")
+        if isinstance(bruto, dict):
+            bruto.update({"valor": res["chave"], "metodo": info["chave_metodo"],
+                          "confianca": res.get("confianca")})
+        log.info("%s | chave recuperada por nova leitura: %s",
+                 info.get("arquivo"), res["chave"])
         return info
-    f = faixas[0]
-    try:
-        novos = reler_regiao(caminho, f["pagina"], f["y"] - 60, f["y"] + 60,
-                             engine, dpi=dpi)
-    except Exception as erro:  # noqa: BLE001
-        log.warning("%s | falha na nova leitura da chave: %s",
-                    info.get("arquivo"), erro)
-        return info
-    if not novos:
-        return info
-    itens2 = [e for e in itens
-              if not (e["pagina"] == f["pagina"]
-                      and abs(e["y"] - f["y"]) <= 70)] + novos
-    ctx = montar_contexto(cnpjs=cnpjs_do_texto(itens),
-                          numero=info.get("numero_nota"),
-                          serie=info.get("serie"),
-                          data_emissao=info.get("data_emissao"),
-                          uf_emitente=(info.get("emitente") or {}).get("uf"))
-    res = escolher_chave(itens2, ctx)
-    if not (res["chave"] and res["valida"]):
-        info["alertas"] = list(info.get("alertas") or []) + [
-            "nova leitura ampliada da faixa da chave nao confirmou a chave"]
-        return info
-    dec = decompor_chave(res["chave"])
-    info["chave_de_acesso"] = res["chave"]
-    info["chave_valida"] = True
-    info["chave_metodo"] = ("nova leitura ampliada da faixa da chave ("
-                            + str(res.get("metodo")) + ")")
-    info["chave_confianca"] = res.get("confianca")
-    info["chave_candidatos"] = [
-        {"chave": c["chave"], "dv_valido": bool(c["checks"].get("dv")),
-         "confirmada": bool(c["valida"]), "score": c["score"],
-         "metodo": c.get("metodo"), "checks": c.get("checks"),
-         "motivos": c.get("motivos")}
-        for c in res["candidatos"][:6]]
-    info["chave_uf"] = dec["uf"]
-    info["chave_cnpj_emitente"] = dec["cnpj"]
-    info["alertas"] = [a for a in info.get("alertas") or []
-                       if "chave" not in a.lower()]
-    bruto = (info.get("_auditoria_bruta") or {}).get("chave_de_acesso")
-    if isinstance(bruto, dict):
-        bruto.update({"valor": res["chave"], "metodo": info["chave_metodo"],
-                      "confianca": res.get("confianca")})
-    log.info("%s | chave recuperada por nova leitura: %s",
-             info.get("arquivo"), res["chave"])
+    info["alertas"] = list(info.get("alertas") or []) + [
+        "nova leitura ampliada da faixa da chave nao confirmou a chave"]
     return info
 
 
