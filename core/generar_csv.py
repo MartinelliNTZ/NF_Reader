@@ -207,11 +207,40 @@ def carregar_json(ruta):
         return json.load(f)
 
 
-def construir_filas(datos, incluir_ocr=False, colunas=None):
+def _texto_ocr_da_nota(nota, textos_ocr=None):
+    """Texto do OCR da nota: campo ``texto_ocr`` ou o JSON externo.
+
+    A partir da versao com ``ocr_textos.json``, o JSON acumulador pode nao
+    guardar mais o texto (para ficar enxuto). Nesse caso o texto e buscado no
+    acervo externo pelo caminho relativo do arquivo.
+    """
+    texto = nota.get("texto_ocr")
+    if texto:
+        return texto
+    if not textos_ocr:
+        return None
+
+    arquivos = textos_ocr.get("arquivos")
+    if not isinstance(arquivos, dict):
+        arquivos = textos_ocr
+
+    for chave in ("caminho_relativo", "arquivo"):
+        referencia = str(nota.get(chave) or "").replace("\\", "/")
+        if not referencia:
+            continue
+        registro = arquivos.get(referencia)
+        if isinstance(registro, dict) and registro.get("texto"):
+            return registro["texto"]
+    return None
+
+
+def construir_filas(datos, incluir_ocr=False, colunas=None, textos_ocr=None):
     """Devolve (cabeceras, filas). Uma fila por produto de cada nota.
 
     colunas: colecao de titulos a manter (filtro de dados da interface).
              None (por omissao) mantem TODAS as colunas.
+    textos_ocr: acervo de ``ocr_textos.json`` (opcional) usado quando o
+             registro nao traz o campo ``texto_ocr``.
     """
     filtro = set(colunas) if colunas is not None else None
 
@@ -242,7 +271,7 @@ def construir_filas(datos, incluir_ocr=False, colunas=None):
                 else:
                     fila.append(_celda(prod.get(ruta)))
             if incluir_ocr:
-                fila.append(_celda(nota.get("texto_ocr")))
+                fila.append(_celda(_texto_ocr_da_nota(nota, textos_ocr)))
             filas.append(fila)
     return cabeceras, filas
 
@@ -272,6 +301,10 @@ def main(argv=None):
                         help="Arquivo CSV de saida (por omissao: notas_fiscales.csv).")
     parser.add_argument("--incluir-ocr", action="store_true",
                         help="Agregar a columna 'texto_ocr' ao final do CSV.")
+    parser.add_argument("--texto-ocr-json", dest="texto_ocr_json",
+                        default=None,
+                        help="JSON externo do texto OCR (por omissao: "
+                             "ocr_textos.json ao lado do JSON de entrada).")
     args = parser.parse_args(argv)
 
     base = Path(__file__).resolve().parent.parent
@@ -294,7 +327,20 @@ def main(argv=None):
         return 1
 
     datos = carregar_json(json_path)
-    cabeceras, filas = construir_filas(datos, incluir_ocr=args.incluir_ocr)
+
+    textos_ocr = None
+    if args.incluir_ocr:
+        caminho_textos = Path(args.texto_ocr_json) if args.texto_ocr_json else (
+            json_path.parent / "ocr_textos.json")
+        if caminho_textos.exists():
+            try:
+                textos_ocr = carregar_json(caminho_textos)
+                print(f" Texto OCR (externo)   : {caminho_textos}")
+            except Exception as erro:  # noqa: BLE001
+                print(f"!! Nao foi possivel ler {caminho_textos}: {erro}")
+
+    cabeceras, filas = construir_filas(datos, incluir_ocr=args.incluir_ocr,
+                                       textos_ocr=textos_ocr)
     guardar_csv(csv_path, cabeceras, filas)
 
     print(f" Notas no JSON          : {len(datos)}")

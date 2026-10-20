@@ -548,3 +548,153 @@ evidência, o campo permanece nulo e a nota é sinalizada como `parcial`.
   `test_celula_fiscal_colada_e_recuperada` e
   `test_celula_fiscal_colada_sem_testemunha_nao_e_mexida`.
 
+---
+
+## 7. Rodada 3 — JSON do texto OCR e leitura de XML de NF-e
+
+Esta rodada acrescenta duas saídas independentes ao pipeline, mantendo o JSON
+consolidado (`notas_fiscais.json`) e o CSV como estavam.
+
+### 7.1 Qualidade do OCR (o "limite" que estava baixo)
+
+O RapidOCR **não** entrega a página inteira ao modelo: antes de detectar e
+reconhecer, ele reduz a imagem para `max_side_len`, cujo padrão no pacote é
+**2000 px** (`rapidocr_onnxruntime/config.yaml`). Uma folha A4 a 300 dpi tem
+2480 × 3508 px e era reduzida para ~1415 × 2000 px — ou seja, **aumentar a DPI
+não trazia ganho**, porque o corte acontecia depois do render.
+
+O pipeline passou a criar o motor com `max_side_len = 4000` (padrão),
+preservando o A4 a 300/400 dpi inteiro. Na interface:
+
+| Opção | Padrão | Efeito |
+|---|---|---|
+| `DPI do OCR` | 300 | resolução do PDF renderizado (150–900) |
+| `Limite de resolução do OCR (px)` | **4000** | maior lado entregue ao modelo (1000–8000); 6000+ preserva 600 dpi, com custo de tempo/memória |
+| `Confiança mínima do OCR` | 0,50 | descarta leituras abaixo do limiar |
+| `Forçar OCR mesmo com texto nativo` | desligado | refaz a leitura por OCR mesmo quando o PDF tem texto embutido (útil para conferir), sem descartar um texto nativo muito maior |
+
+`obter_engine_ocr()` agora recebe esses parâmetros e mantém **um motor por
+combinação** (mudar a qualidade nas opções realmente troca a configuração, sem
+recriar o modelo a cada arquivo).
+
+Aferição em `8643.pdf` (1 página, 300 dpi, `max_side_len=4000`): 174 itens,
+6.003 caracteres, confiança média 0,972 / mínima 0,682, 22,4 s, chave de
+acesso lida corretamente — contra 5.938 caracteres no texto armazenado da
+execução antiga (2000 px, que também incluía a releitura da faixa da chave).
+
+### 7.2 `ocr_textos.json` — texto do OCR sempre em arquivo externo
+
+Sempre que o processamento lê um PDF, o texto passa a ser registrado em
+`ocr_textos.json` (acumulativo entre execuções), com **um registro por
+arquivo**:
+
+```json
+{
+  "gerado_em": "...",
+  "atualizado_em": "...",
+  "pasta_raiz": "...",
+  "configuracao": {"dpi": 300, "max_side_len": 4000, "text_score": 0.5,
+                   "forcar_ocr": false, "usar_ocr": true},
+  "total_arquivos": 1,
+  "arquivos": {
+    "8643.pdf": {
+      "arquivo": "8643.pdf",
+      "caminho_relativo": "8643.pdf",
+      "origem_texto": "ocr",
+      "dpi": 300,
+      "paginas": 1,
+      "quantidade_itens": 174,
+      "confianca_media": 0.9724,
+      "confianca_minima": 0.6822,
+      "itens_baixa_confianca": 2,
+      "texto": "[p1 y=108 x=2205] NF-e\n...",
+      "texto_por_pagina": [{"pagina": 1, "texto": "..."}],
+      "itens": [{"texto": "...", "pagina": 1, "x": 0.0, "y": 0.0,
+                 "x0": 0.0, "x1": 0.0, "y0": 0.0, "y1": 0.0,
+                 "largura": 0.0, "altura": 0.0, "conf": 0.99,
+                 "x_rel": 0.0, "y_rel": 0.0}],
+      "diagnostico": {},
+      "hash_arquivo": "...",
+      "gerado_em": "..."
+    }
+  }
+}
+```
+
+O JSON principal fica **enxuto**: o campo `texto_ocr` só é gravado nele se a
+opção *"Salvar 'texto_ocr' também no JSON principal"* estiver marcada. A coluna
+`texto_ocr` do CSV continua funcionando: quando o campo não existe no JSON, o
+texto é buscado no `ocr_textos.json` (o `core/generar_csv.py` também aceita
+`--texto-ocr-json` para uso fora da interface).
+
+### 7.3 XML de NF-e — `notas_fiscais_xml.json`
+
+O pipeline agora procura `*.xml` na pasta/subpastas (opção *"Processar XML de
+NF-e"*, ligada por padrão) e interpreta `nfeProc`, `NFe` e `infNFe`, com ou sem
+namespace:
+
+* chave pelo atributo `Id` do `<infNFe>` (ou `protNFe/infProt/chNFe`),
+  `chave_valida` pelo DV; a conferência cruzada fica em `chave_confirmacao`;
+* cabeçalho (ide), emitente, destinatário, transportadora, volumes (pesos
+  somados), totais, pagamentos e informações adicionais;
+* produtos no **mesmo formato do PDF** (`codigo`, `descricao`, `ncm`, `cfop`,
+  `origem_cst`, `unidade`, `quantidade`, `valor_unitario`, `valor_total`,
+  `bc_icms`, `valor_icms`, `valor_ipi`, `aliquota`, `lote`, `registro_mapa`,
+  classificação do insumo...), permitindo que o CSV seja gerado igual;
+* `origem_texto = "xml"`, `paginas = null` e `fonte_dados = "xml"`.
+
+Além de entrar no consolidado, cada nota gera uma entrada no arquivo
+**exclusivo de XML** (`notas_fiscais_xml.json`), que guarda a árvore completa
+do documento (`ide`, `emit`, `dest`, `itens`, `total`, `transp`, `cobr`, `pag`,
+`infAdic`, `infNFeSupl`, `protNFe`, blocos eventuais):
+
+```json
+{
+  "gerado_em": "...",
+  "pasta_raiz": "...",
+  "fonte": "XML da NF-e",
+  "quantidade_notas": 3,
+  "falhas": [],
+  "notas": {
+    "35211246677860000408550020001491041071939416": {
+      "arquivo": "...xml", "chave_de_acesso": "...", "produtos": [],
+      "auditoria": {}, "xml": {"ide": {}, "itens": [], "total": {}}
+    }
+  }
+}
+```
+
+Regra de precedência: quando PDF e XML descrevem a **mesma chave**, o XML
+prevalece (fonte oficial) e os campos que só existem no PDF (como
+`texto_ocr`) são preservados por `mesclar_com_xml`.
+
+### 7.4 Interface e linha de comando
+
+* novas opções no painel: XML, JSON externo do OCR, `texto_ocr` no JSON
+  principal, forçar OCR, limite de resolução e confiança mínima;
+* estado da pasta mostra XMLs encontrados e o tamanho do `ocr_textos.json`;
+* duas abas novas — **Texto OCR** e **XML** — com prévia legível e botão para
+  abrir o arquivo completo;
+* `extrair_notas.py`: `--max-side-len`, `--text-score`, `--forcar-ocr`,
+  `--sem-texto-ocr`;
+* `extrair_xml.py` (novo): `python core/extrair_xml.py --raiz PASTA`;
+* `generar_csv.py`: `--texto-ocr-json`;
+* `reprocessar_notas.py`: `--max-side-len`, `--text-score`, `--sem-xml`
+  (e backup também de `notas_fiscais_xml.json` / `ocr_textos.json`).
+
+### 7.5 Testes
+
+`python tests/run_tests.py` → **97 testes OK** (eram 72). Novos:
+
+* `tests/test_extrair_xml.py` — chave/DV, cabeçalho, somas de volumes,
+  produto no formato do PDF, bloco `xml` completo, XML sem namespace, XML
+  inválido e payload do JSON exclusivo;
+* `tests/test_texto_ocr.py` — formato do texto, confiança, registro por
+  arquivo, persistência acumulativa, formato antigo, arquivo corrompido e
+  fallback do CSV para o JSON externo;
+* `tests/test_leitura_documento.py` — parâmetros/cache do motor de OCR e o
+  novo padrão de `max_side_len`;
+* `tests/test_nf_reader.py` — precedência do XML na mesclagem (preservando
+  `texto_ocr`) e pipeline de ponta a ponta de uma pasta só com XML.
+
+

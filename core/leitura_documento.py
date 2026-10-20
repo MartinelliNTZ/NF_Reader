@@ -91,17 +91,65 @@ def qualidade_texto_nativo(itens) -> dict:
 # OCR (RapidOCR) + OpenCV para o tratamento da imagem
 # ---------------------------------------------------------------------------
 
-_OCR_ENGINE = None
+# Qualidade x custo do OCR
+# ------------------------
+# O RapidOCR NAO entrega a imagem inteira ao modelo: antes de detectar e
+# reconhecer ele reduz a pagina para ``max_side_len`` (config.yaml:
+# ``max_side_len = 2000``). Uma folha A4 a 300 dpi tem 2480 x 3508 px e era
+# reduzida para ~1415 x 2000 px - perda de ~43% de resolucao linear, que o
+# aumento da DPI nao recuperava (o corte era aplicado depois do render).
+# Com 4000 px o A4 a 300/400 dpi passa inteiro pelo modelo.
+MAX_SIDE_LEN_PADRAO = 4000
+TEXT_SCORE_PADRAO = 0.50
+
+# Um motor por combinacao de parametros (evita recriar o modelo a cada arquivo
+# e garante que mudar a qualidade nas opcoes realmente troque a configuracao).
+_OCR_ENGINES = {}
 
 
-def obter_engine_ocr():
-    """Instancia (uma vez) o motor RapidOCR."""
-    global _OCR_ENGINE
-    if _OCR_ENGINE is None:
-        print(">> Inicializando motor de OCR (RapidOCR)...")
-        from rapidocr_onnxruntime import RapidOCR
-        _OCR_ENGINE = RapidOCR()
-    return _OCR_ENGINE
+def obter_engine_ocr(max_side_len=MAX_SIDE_LEN_PADRAO,
+                     text_score=TEXT_SCORE_PADRAO, limit_side_len=None):
+    """Instancia (e reutiliza) o motor RapidOCR com a qualidade pedida.
+
+    Parametros
+    ----------
+    max_side_len : int
+        Maior lado da imagem entregue ao modelo, em pixels. O padrao do
+        RapidOCR (2000) reduz um A4 a 300 dpi; 4000 preserva a pagina inteira.
+        Valores maiores (6000+) preservam 600 dpi ao custo de tempo/memoria.
+    text_score : float
+        Confianca minima para aceitar um texto reconhecido (padrao 0.50).
+        Abaixo disso o texto e descartado pelo motor.
+    limit_side_len : int | None
+        Limite da DETECCAO (``Det.limit_side_len``). ``None`` mantem o padrao
+        do RapidOCR (736 com ``limit_type='min'``), que apenas AMPLIA imagens
+        pequenas - a resolucao da pagina nao e reduzida por esse limite.
+    """
+    chave = (
+        int(max_side_len),
+        round(float(text_score), 4),
+        None if limit_side_len in (None, "", 0) else int(limit_side_len),
+    )
+
+    motor = _OCR_ENGINES.get(chave)
+    if motor is not None:
+        return motor
+
+    print(
+        ">> Inicializando motor de OCR (RapidOCR) | "
+        f"max_side_len={chave[0]} text_score={chave[1]:.2f}"
+        + (f" det_limit_side_len={chave[2]}" if chave[2] else "")
+    )
+
+    from rapidocr_onnxruntime import RapidOCR
+
+    parametros = {"max_side_len": chave[0], "text_score": chave[1]}
+    if chave[2]:
+        parametros["det_limit_side_len"] = chave[2]
+
+    motor = RapidOCR(**parametros)
+    _OCR_ENGINES[chave] = motor
+    return motor
 
 
 def _pixmap_para_bgr(pix):
@@ -200,15 +248,19 @@ def reler_regiao(caminho, pagina, y0, y1, engine, dpi=DPI_REFERENCIA,
 # Escolha da fonte de texto (Etapa A)
 # ---------------------------------------------------------------------------
 
-def ler_documento(caminho, engine=None, dpi=DPI_REFERENCIA, sem_ocr=False):
+def ler_documento(caminho, engine=None, dpi=DPI_REFERENCIA, sem_ocr=False,
+                  forcar_ocr=False):
     """Devolve ``(itens, origem, diagnostico)``.
 
     * tenta o texto nativo e AVALIA sua qualidade;
     * se o nativo nao bastar e o OCR estiver disponivel, roda o OCR e fica com
       a leitura de melhor qualidade (nunca pior);
+    * ``forcar_ocr`` roda o OCR mesmo quando o texto nativo ja e suficiente
+      (util para conferir/reprocessar com qualidade maior);
     * ``sem_ocr`` desliga completamente o OCR.
     """
-    diag = {"origem": None, "nativo": None, "ocr": None}
+    diag = {"origem": None, "nativo": None, "ocr": None,
+            "forcado": bool(forcar_ocr)}
     nativo = None
     try:
         nativo = ler_paginas_texto(caminho, dpi=dpi)
@@ -222,7 +274,7 @@ def ler_documento(caminho, engine=None, dpi=DPI_REFERENCIA, sem_ocr=False):
             diag["origem"] = "texto"
             return nativo, "texto", diag
         return None, None, diag
-    if q_nativo["suficiente"]:
+    if q_nativo["suficiente"] and not forcar_ocr:
         diag["origem"] = "texto"
         return nativo, "texto", diag
 
@@ -233,9 +285,23 @@ def ler_documento(caminho, engine=None, dpi=DPI_REFERENCIA, sem_ocr=False):
         diag["erro_ocr"] = str(erro)
     q_ocr = qualidade_texto_nativo(por_ocr)
     diag["ocr"] = q_ocr
-    if por_ocr and (not nativo or q_ocr["caracteres"] > q_nativo["caracteres"]):
-        diag["origem"] = "ocr"
-        return por_ocr, "ocr", diag
+
+    if por_ocr:
+        if forcar_ocr:
+            # OCR forcado: aceita a leitura do OCR, mas nunca descarta um texto
+            # nativo muito maior (indicio de OCR ruim naquela pagina).
+            minimo = max(1, int(q_nativo["caracteres"] * 0.5))
+            if not nativo or q_ocr["caracteres"] >= minimo:
+                diag["origem"] = "ocr"
+                return por_ocr, "ocr", diag
+            diag["ocr_recusado"] = (
+                "OCR forcado devolveu menos de 50% dos caracteres do texto "
+                "nativo; mantido o texto nativo"
+            )
+        elif not nativo or q_ocr["caracteres"] > q_nativo["caracteres"]:
+            diag["origem"] = "ocr"
+            return por_ocr, "ocr", diag
+
     if nativo:
         diag["origem"] = "texto"
         return nativo, "texto", diag

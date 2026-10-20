@@ -54,7 +54,8 @@ from pathlib import Path
 
 try:  # executado como pacote: core.extrair_notas
     from .classificador_produtos import classificar
-    from .leitura_documento import (DPI_REFERENCIA, ler_documento,
+    from .leitura_documento import (DPI_REFERENCIA, MAX_SIDE_LEN_PADRAO,
+                                    TEXT_SCORE_PADRAO, ler_documento,
                                     ler_paginas_texto, obter_engine_ocr,
                                     reler_regiao)
     from .normalizar_numeros import (generar_reporte,
@@ -67,7 +68,8 @@ try:  # executado como pacote: core.extrair_notas
                                  montar_contexto, validar_consistencia)
 except ImportError:  # execucao direta: python core/extrair_notas.py
     from classificador_produtos import classificar
-    from leitura_documento import (DPI_REFERENCIA, ler_documento,
+    from leitura_documento import (DPI_REFERENCIA, MAX_SIDE_LEN_PADRAO,
+                                   TEXT_SCORE_PADRAO, ler_documento,
                                    ler_paginas_texto, obter_engine_ocr,
                                    reler_regiao)
     from normalizar_numeros import (generar_reporte,
@@ -1306,12 +1308,31 @@ def _reler_chave(caminho, itens, info, engine, dpi):
 
 
 def processar_pdf(caminho, raiz, engine=None, dpi=DPI_REFERENCIA,
-                  tentar_reler=True):
-    """Processa um PDF: (info, chave_registro, chave_valida, motivo, revision)."""
+                  tentar_reler=True, coletor_texto=None,
+                  incluir_texto_ocr=True, forcar_ocr=False):
+    """Processa um PDF: (info, chave_registro, chave_valida, motivo, revision).
+
+    ``coletor_texto`` (dict opcional) recebe a leitura bruta
+    (``itens``/``origem``/``diagnostico``/``dpi``) para que o orquestrador possa
+    gravar o JSON externo do texto OCR sem depender do campo ``texto_ocr``.
+
+    ``incluir_texto_ocr=False`` mantem o JSON acumulador enxuto (o texto passa a
+    ficar somente no arquivo externo ``ocr_textos.json``).
+    """
     rel = str(Path(caminho).relative_to(raiz))
     log.info("%s | inicio de extracao", rel)
 
-    itens, origem, diag_leitura = ler_documento(caminho, engine, dpi)
+    itens, origem, diag_leitura = ler_documento(caminho, engine, dpi,
+                                                forcar_ocr=forcar_ocr)
+    if coletor_texto is not None:
+        coletor_texto.clear()
+        coletor_texto.update({
+            "itens": itens or [],
+            "origem": origem,
+            "diagnostico": diag_leitura,
+            "dpi": dpi,
+            "arquivo": rel,
+        })
     if not itens:
         log.warning("%s | nao foi possivel extrair texto nem OCR do PDF", rel)
         return (None, None, False,
@@ -1367,10 +1388,11 @@ def processar_pdf(caminho, raiz, engine=None, dpi=DPI_REFERENCIA,
     # ---- auditoria + texto do OCR ----------------------------------------
     montar_auditoria(info)
     info.pop("_diagnostico_leitura", None)
-    ent = sorted(itens, key=lambda e: (e["pagina"], e["y"], e["x"]))
-    info["texto_ocr"] = "\n".join(
-        f"[p{e['pagina']} y={e['y']:.0f} x={e['x']:.0f}] {e['texto']}"
-        for e in ent)
+    if incluir_texto_ocr:
+        ent = sorted(itens, key=lambda e: (e["pagina"], e["y"], e["x"]))
+        info["texto_ocr"] = "\n".join(
+            f"[p{e['pagina']} y={e['y']:.0f} x={e['x']:.0f}] {e['texto']}"
+            for e in ent)
 
     chave_registro = chave_do_registro(info)
     log.info("%s | registro=%s produtos=%d status=%s revisao=%s", rel,
@@ -1401,6 +1423,20 @@ def main(argv=None):
                              "notas_fiscales.json).")
     parser.add_argument("--dpi", type=int, default=300,
                         help="Resolucao para OCR (por omissao: 300).")
+    parser.add_argument("--max-side-len", type=int,
+                        default=int(MAX_SIDE_LEN_PADRAO),
+                        help="Maior lado da imagem no OCR, em px "
+                             f"(por omissao: {int(MAX_SIDE_LEN_PADRAO)}; o "
+                             "padrao interno do RapidOCR e 2000).")
+    parser.add_argument("--text-score", type=float,
+                        default=float(TEXT_SCORE_PADRAO),
+                        help="Confianca minima do texto reconhecido "
+                             f"(por omissao: {TEXT_SCORE_PADRAO}).")
+    parser.add_argument("--forcar-ocr", action="store_true",
+                        help="Roda OCR mesmo quando o PDF tem texto nativo.")
+    parser.add_argument("--sem-texto-ocr", action="store_true",
+                        help="NAO gravar o campo texto_ocr no JSON "
+                             "acumulador.")
     parser.add_argument("--so-novas", action="store_true",
                         help="NAO atualizar registros ja existentes no JSON.")
     parser.add_argument("--sem-ocr", action="store_true",
@@ -1434,7 +1470,8 @@ def main(argv=None):
         return
 
     datos = carregar_json(json_path)
-    engine = None if args.sem_ocr else obter_engine_ocr()
+    engine = None if args.sem_ocr else obter_engine_ocr(
+        max_side_len=args.max_side_len, text_score=args.text_score)
 
     contadores = {"inseridas": 0, "atualizadas": 0, "sem_alteracao": 0,
                   "parciais": 0, "falhas": 0}
@@ -1446,7 +1483,9 @@ def main(argv=None):
         print(f"[{i}/{len(pdfs)}] Processando: {rel}")
         try:
             info, chave_reg, ok, motivo, revision = processar_pdf(
-                pdf, raiz, engine, args.dpi)
+                pdf, raiz, engine, args.dpi,
+                incluir_texto_ocr=not args.sem_texto_ocr,
+                forcar_ocr=args.forcar_ocr)
         except Exception as e:  # noqa: BLE001
             info = chave_reg = ok = None
             motivo = f"erro inesperado: {e}"

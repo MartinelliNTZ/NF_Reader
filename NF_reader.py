@@ -11,11 +11,22 @@ Responsabilidade deste módulo:
     - consolidar resultados;
     - entregar os dados prontos para a UI exibir.
 
+Fontes de dados aceitas na pasta (e subpastas):
+    - PDF de NF-e/DANFE  -> `core/extrair_notas.py` (texto nativo/OCR);
+    - XML de NF-e        -> `core/extrair_xml.py` (dados oficiais).
+
+Artefatos gerados na pasta:
+    - notas_fiscais.json       registros consolidados (PDF + XML);
+    - notas_fiscais.csv        uma linha por produto;
+    - notas_fiscais_xml.json   somente notas lidas de XML (com a árvore XML);
+    - ocr_textos.json          texto/itens/qualidade do OCR por arquivo;
+    - relatorio_normalizacao.txt  valores numéricos em revisão manual.
+
 A interface visual está em:
     core/ui_principal.py
 
 Execução:
-    python leitor_notas_fiscais.py
+    python NF_reader.py
 """
 
 from __future__ import annotations
@@ -59,6 +70,25 @@ from core.extrair_notas import (
     obter_engine_ocr as obter_motor_ocr,
     processar_pdf,
     salvar_json,
+)
+
+from core.leitura_documento import (
+    MAX_SIDE_LEN_PADRAO,
+    TEXT_SCORE_PADRAO,
+)
+
+from core.extrair_xml import (
+    NOME_ARQUIVO_XML_JSON,
+    processar_xml as processar_arquivo_xml,
+    salvar_json_xml,
+)
+
+from core.texto_ocr import (
+    NOME_ARQUIVO_TEXTO_OCR,
+    carregar_textos,
+    montar_registro as montar_registro_texto,
+    registrar_arquivo as registrar_texto_arquivo,
+    salvar_textos,
 )
 
 from core.rastreio import (
@@ -167,6 +197,34 @@ def mesclar_dados(
     return resultado
 
 
+def mesclar_com_xml(
+    dados_xml,
+    dados_existentes,
+):
+    """Mescla o registro do XML sobre o registro vindo do PDF.
+
+    O XML é a fonte OFICIAL da NF-e: seus valores prevalecem. Campos que só
+    existem no PDF (ex.: ``texto_ocr``) são preservados, e a estrutura é mantida
+    (nenhuma chave do PDF é descartada).
+    """
+    if not isinstance(dados_existentes, dict):
+        return dict(dados_xml) if isinstance(dados_xml, dict) else dados_xml
+    if not isinstance(dados_xml, dict):
+        return dados_existentes
+
+    resultado = dict(dados_existentes)
+    for chave, valor in dados_xml.items():
+        if chave == "texto_ocr":
+            # o texto pertence à leitura do PDF, não ao XML
+            continue
+        existente = resultado.get(chave)
+        if isinstance(valor, dict) and isinstance(existente, dict):
+            resultado[chave] = mesclar_com_xml(valor, existente)
+        elif not valor_esta_vazio(valor):
+            resultado[chave] = valor
+    return resultado
+
+
 # =============================================================================
 # Utilitários do orquestrador
 # =============================================================================
@@ -235,6 +293,12 @@ def processar_pasta(
     dpi=300,
     apenas_adicionar=True,
     campos_csv=None,
+    processar_xml=True,
+    gerar_texto_ocr_json=True,
+    incluir_texto_ocr_json=False,
+    forcar_ocr=False,
+    ocr_max_side_len=MAX_SIDE_LEN_PADRAO,
+    ocr_text_score=TEXT_SCORE_PADRAO,
     callback_progresso: CallbackProgresso = None,
     callback_status: CallbackStatus = None,
     callback_aviso: CallbackAviso = None,
@@ -244,6 +308,14 @@ def processar_pasta(
 
     Esta função não conhece a interface gráfica. Ela recebe callbacks genéricos
     que o worker converte em sinais Qt.
+
+    Saídas geradas na pasta:
+        notas_fiscais.json       - registros consolidados (PDF + XML);
+        notas_fiscais.csv        - uma linha por produto;
+        notas_fiscais_xml.json   - SOMENTE notas lidas de XML (com a árvore
+                                   completa do XML em ``notas[chave].xml``);
+        ocr_textos.json          - texto/itens/qualidade do OCR por arquivo;
+        relatorio_normalizacao.txt - valores numéricos em revisão.
     """
     pasta_raiz = Path(
         pasta_raiz
@@ -258,24 +330,38 @@ def processar_pasta(
     caminho_relatorio = (
         pasta_raiz / NOME_ARQUIVO_RELATORIO
     )
+    caminho_xml_json = (
+        pasta_raiz / NOME_ARQUIVO_XML_JSON
+    )
+    caminho_texto_ocr = (
+        pasta_raiz / NOME_ARQUIVO_TEXTO_OCR
+    )
 
     arquivos_pdf = sorted(
         pasta_raiz.rglob("*.pdf")
     )
+    arquivos_xml = (
+        sorted(pasta_raiz.rglob("*.xml"))
+        if processar_xml else []
+    )
 
     rastreio_log.info("==== PIPELINE NF_reader | pasta=%s", pasta_raiz)
-    rastreio_log.info("pipeline | PDFs=%d OCR=%s incluir_ocr_csv=%s dpi=%d apenas_adicionar=%s",
-                      len(arquivos_pdf), usar_ocr, incluir_texto_ocr_csv, dpi,
-                      apenas_adicionar)
+    rastreio_log.info(
+        "pipeline | PDFs=%d XMLs=%d OCR=%s forcar_ocr=%s dpi=%d "
+        "max_side_len=%d text_score=%.2f incluir_ocr_csv=%s apenas_adicionar=%s",
+        len(arquivos_pdf), len(arquivos_xml), usar_ocr, forcar_ocr, dpi,
+        ocr_max_side_len, ocr_text_score, incluir_texto_ocr_csv,
+        apenas_adicionar)
     rastreio_log.info("pipeline | filtro de campos (%s): %s",
                       "todos" if campos_csv is None else len(campos_csv),
                       "todos" if campos_csv is None else list(campos_csv))
 
-    if not arquivos_pdf:
-        rastreio_log.warning("pipeline | nenhum PDF encontrado em %s", pasta_raiz)
+    if not arquivos_pdf and not arquivos_xml:
+        rastreio_log.warning(
+            "pipeline | nenhum PDF/XML encontrado em %s", pasta_raiz)
         return {
             "erro": (
-                "Nenhum arquivo PDF foi encontrado "
+                "Nenhum arquivo PDF ou XML foi encontrado "
                 "na pasta informada."
             )
         }
@@ -297,20 +383,43 @@ def processar_pasta(
                       caminho_json, quantidade_antes)
 
     # -------------------------------------------------------------------------
+    # Texto do OCR (arquivo externo, acumulativo)
+    # -------------------------------------------------------------------------
+
+    textos_ocr = carregar_textos(caminho_texto_ocr)
+    textos_ocr["pasta_raiz"] = str(pasta_raiz)
+    textos_ocr["configuracao"] = {
+        "dpi": dpi,
+        "max_side_len": int(ocr_max_side_len),
+        "text_score": float(ocr_text_score),
+        "forcar_ocr": bool(forcar_ocr),
+        "usar_ocr": bool(usar_ocr),
+    }
+    quantidade_textos_antes = len(textos_ocr.get("arquivos") or {})
+    rastreio_log.info(
+        "pipeline | texto OCR externo: %s (%d arquivos)",
+        caminho_texto_ocr, quantidade_textos_antes)
+
+    # -------------------------------------------------------------------------
     # OCR
     # -------------------------------------------------------------------------
 
     motor_ocr = None
 
-    if usar_ocr:
+    if usar_ocr and arquivos_pdf:
         if callback_status:
             callback_status(
                 "Inicializando o mecanismo de OCR (RapidOCR)..."
             )
 
         try:
-            motor_ocr = obter_motor_ocr()
-            rastreio_log.info("pipeline | motor OCR inicializado")
+            motor_ocr = obter_motor_ocr(
+                max_side_len=ocr_max_side_len,
+                text_score=ocr_text_score,
+            )
+            rastreio_log.info(
+                "pipeline | motor OCR inicializado (max_side_len=%d, "
+                "text_score=%.2f)", ocr_max_side_len, ocr_text_score)
 
             if callback_status:
                 callback_status(
@@ -331,6 +440,12 @@ def processar_pasta(
 
     quantidade_total_pdfs = len(
         arquivos_pdf
+    )
+    quantidade_total_xml = len(
+        arquivos_xml
+    )
+    quantidade_total_documentos = (
+        quantidade_total_pdfs + quantidade_total_xml
     )
 
     horario_inicio = time.time()
@@ -358,16 +473,17 @@ def processar_pasta(
         )
 
         percentual = int(
-            ((indice - 1) / quantidade_total_pdfs) * 90
+            ((indice - 1) / quantidade_total_documentos) * 90
         )
 
         texto_progresso = (
-            f"[{indice}/{quantidade_total_pdfs}] "
+            f"[{indice}/{quantidade_total_documentos}] "
             f"Processando {caminho_pdf.name}"
         )
 
         rastreio_log.info("pipeline | [%d/%d] processando %s",
-                          indice, quantidade_total_pdfs, caminho_relativo)
+                          indice, quantidade_total_documentos,
+                          caminho_relativo)
 
         if callback_progresso:
             callback_progresso(
@@ -413,6 +529,8 @@ def processar_pasta(
                 continue
 
         # Extração
+        coletor_texto: dict = {}
+
         try:
             (
                 informacoes_nota,
@@ -425,6 +543,9 @@ def processar_pasta(
                 pasta_raiz,
                 motor_ocr,
                 dpi,
+                coletor_texto=coletor_texto,
+                incluir_texto_ocr=incluir_texto_ocr_json,
+                forcar_ocr=forcar_ocr,
             )
 
         except Exception as erro:  # noqa: BLE001
@@ -441,6 +562,28 @@ def processar_pasta(
                 "pipeline | %s | erro inesperado: %s",
                 caminho_relativo, erro,
                 exc_info=True)
+
+        # ---- texto lido, sempre registrado no JSON externo ------------------
+        if gerar_texto_ocr_json:
+            registro_texto = montar_registro_texto(
+                str(caminho_relativo),
+                coletor_texto.get("itens") or [],
+                origem=coletor_texto.get("origem"),
+                dpi=dpi,
+                diagnostico=coletor_texto.get("diagnostico"),
+                hash_arquivo=(informacoes_nota or {}).get("hash_arquivo"),
+            )
+            registrar_texto_arquivo(
+                textos_ocr,
+                str(caminho_relativo),
+                registro_texto,
+            )
+            rastreio_log.info(
+                "pipeline | %s | texto externo: origem=%s itens=%d "
+                "confianca_media=%s", caminho_relativo,
+                registro_texto.get("origem_texto"),
+                registro_texto.get("quantidade_itens"),
+                registro_texto.get("confianca_media"))
 
         if not chave_acesso:
             contadores["falhas"] += 1
@@ -495,6 +638,106 @@ def processar_pasta(
                                  if informacoes_nota else motivo)
 
     # -------------------------------------------------------------------------
+    # XML (fonte oficial da NF-e, sem OCR)
+    # -------------------------------------------------------------------------
+
+    # falhas de PDF (as falhas totais passam a incluir tambem os XMLs)
+    falhas_pdf = contadores["falhas"]
+
+    notas_xml: dict = {}
+    falhas_xml: list = []
+    xml_processados = 0
+
+    for indice, caminho_xml in enumerate(arquivos_xml, start=1):
+        caminho_relativo = caminho_xml.relative_to(
+            pasta_raiz
+        )
+
+        posicao = quantidade_total_pdfs + indice
+        percentual = int(
+            ((posicao - 1) / quantidade_total_documentos) * 90
+        )
+
+        texto_progresso = (
+            f"[{posicao}/{quantidade_total_documentos}] "
+            f"Processando {caminho_xml.name}"
+        )
+
+        rastreio_log.info("pipeline | [%d/%d] processando XML %s",
+                          posicao, quantidade_total_documentos,
+                          caminho_relativo)
+
+        if callback_progresso:
+            callback_progresso(percentual, texto_progresso)
+        if callback_status:
+            callback_status(texto_progresso)
+
+        try:
+            (
+                informacoes_xml,
+                chave_xml,
+                extracao_completa,
+                motivo,
+                revisao,
+            ) = processar_arquivo_xml(
+                caminho_xml,
+                pasta_raiz,
+            )
+
+        except Exception as erro:  # noqa: BLE001
+            informacoes_xml = None
+            chave_xml = None
+            extracao_completa = None
+            motivo = f"Erro inesperado: {erro}"
+            revisao = []
+
+            traceback.print_exc()
+            rastreio_log.error(
+                "pipeline | %s | erro inesperado no XML: %s",
+                caminho_relativo, erro, exc_info=True)
+
+        if not informacoes_xml or not chave_xml:
+            contadores["falhas"] += 1
+            rastreio_log.error(
+                "pipeline | %s | XML NAO processado -> %s",
+                caminho_relativo, motivo)
+
+            detalhe = {
+                "arquivo": str(caminho_relativo),
+                "motivo": motivo or "XML nao processado",
+            }
+            detalhes_falhas.append(detalhe)
+            falhas_xml.append(detalhe)
+            continue
+
+        xml_processados += 1
+        registros_para_revisao.extend(revisao or [])
+        notas_xml[chave_xml] = informacoes_xml
+
+        if chave_xml in dados:
+            # o XML prevalece sobre o que foi lido por OCR no PDF
+            dados[chave_xml] = mesclar_com_xml(
+                informacoes_xml,
+                dados[chave_xml],
+            )
+            contadores["atualizadas"] += 1
+            rastreio_log.info(
+                "pipeline | %s | chave %s ATUALIZADA (XML prevalece)",
+                caminho_relativo, chave_xml)
+        else:
+            dados[chave_xml] = informacoes_xml
+            contadores["inseridas"] += 1
+            rastreio_log.info("pipeline | %s | chave %s INSERTADA (XML)",
+                              caminho_relativo, chave_xml)
+
+        if not extracao_completa:
+            contadores["parciais"] += 1
+            rastreio_log.warning(
+                "pipeline | %s | extracao XML PARCIAL (%s)",
+                caminho_relativo,
+                informacoes_xml.get("motivo_extracao_parcial"))
+
+    # -------------------------------------------------------------------------
     # Saídas
     # -------------------------------------------------------------------------
 
@@ -508,6 +751,35 @@ def processar_pasta(
         dados,
         caminho_json,
     )
+
+    if arquivos_xml:
+        if callback_progresso:
+            callback_progresso(
+                93,
+                "Salvando JSON de XML...",
+            )
+
+        salvar_json_xml(
+            notas_xml,
+            caminho_xml_json,
+            pasta_raiz,
+            falhas_xml,
+        )
+        rastreio_log.info(
+            "pipeline | JSON de XML: %s (%d notas, %d falhas)",
+            caminho_xml_json, len(notas_xml), len(falhas_xml))
+
+    if gerar_texto_ocr_json and arquivos_pdf:
+        if callback_progresso:
+            callback_progresso(
+                94,
+                "Salvando JSON do texto OCR...",
+            )
+
+        salvar_textos(textos_ocr, caminho_texto_ocr)
+        rastreio_log.info(
+            "pipeline | JSON de texto OCR: %s (%d arquivos)",
+            caminho_texto_ocr, len(textos_ocr.get("arquivos") or {}))
 
     quantidade_depois = len(
         dados
@@ -523,6 +795,7 @@ def processar_pasta(
         dados,
         incluir_ocr=incluir_texto_ocr_csv,
         colunas=campos_csv,
+        textos_ocr=textos_ocr if incluir_texto_ocr_csv else None,
     )
 
     salvar_csv(
@@ -550,17 +823,19 @@ def processar_pasta(
     )
 
     rastreio_log.info(
-        "pipeline | RESULTADO: pdfs=%d inseridas=%d atualizadas=%d "
-        "parciais=%d falhas=%d antes=%d depois=%d duracao=%.1fs",
-        quantidade_total_pdfs, contadores["inseridas"],
-        contadores["atualizadas"], contadores["parciais"],
-        contadores["falhas"], quantidade_antes,
+        "pipeline | RESULTADO: pdfs=%d xmls=%d xml_ok=%d inseridas=%d "
+        "atualizadas=%d parciais=%d falhas=%d antes=%d depois=%d duracao=%.1fs",
+        quantidade_total_pdfs, quantidade_total_xml, xml_processados,
+        contadores["inseridas"], contadores["atualizadas"],
+        contadores["parciais"], contadores["falhas"], quantidade_antes,
         quantidade_depois, duracao_segundos)
     if detalhes_falhas:
         for d in detalhes_falhas:
             rastreio_log.error("pipeline | FALHA %s -> %s",
                                d.get("arquivo"), d.get("motivo"))
     rastreio_log.info("pipeline | JSON=%s CSV=%s", caminho_json, caminho_csv)
+    rastreio_log.info("pipeline | XML JSON=%s | TEXTO OCR JSON=%s",
+                      caminho_xml_json, caminho_texto_ocr)
 
     if callback_progresso:
         callback_progresso(
@@ -580,8 +855,17 @@ def processar_pasta(
         "caminho_relatorio": str(
             caminho_relatorio
         ),
+        "caminho_xml_json": str(caminho_xml_json),
+        "caminho_texto_ocr": str(caminho_texto_ocr),
         "quantidade_pdfs": (
             quantidade_total_pdfs
+        ),
+        "quantidade_xml": quantidade_total_xml,
+        "xml_processados": xml_processados,
+        "xml_falhas": len(falhas_xml),
+        "falhas_pdf": falhas_pdf,
+        "quantidade_textos_ocr": len(
+            textos_ocr.get("arquivos") or {}
         ),
         "inseridas": contadores["inseridas"],
         "atualizadas": (
@@ -656,6 +940,42 @@ class TrabalhadorProcessamento(QObject):
                 campos_csv=(
                     self.configuracao.get(
                         "campos_csv"
+                    )
+                ),
+                processar_xml=(
+                    self.configuracao.get(
+                        "processar_xml",
+                        True,
+                    )
+                ),
+                gerar_texto_ocr_json=(
+                    self.configuracao.get(
+                        "gerar_texto_ocr_json",
+                        True,
+                    )
+                ),
+                incluir_texto_ocr_json=(
+                    self.configuracao.get(
+                        "incluir_texto_ocr_json",
+                        False,
+                    )
+                ),
+                forcar_ocr=(
+                    self.configuracao.get(
+                        "forcar_ocr",
+                        False,
+                    )
+                ),
+                ocr_max_side_len=(
+                    self.configuracao.get(
+                        "ocr_max_side_len",
+                        MAX_SIDE_LEN_PADRAO,
+                    )
+                ),
+                ocr_text_score=(
+                    self.configuracao.get(
+                        "ocr_text_score",
+                        TEXT_SCORE_PADRAO,
                     )
                 ),
                 callback_progresso=(
@@ -744,6 +1064,14 @@ class AplicacaoNotasFiscais(QObject):
             self.abrir_csv
         )
 
+        self.janela.abrir_texto_ocr_solicitado.connect(
+            self.abrir_texto_ocr
+        )
+
+        self.janela.abrir_xml_json_solicitado.connect(
+            self.abrir_xml_json
+        )
+
     def mostrar(self) -> None:
         self.janela.show()
 
@@ -767,7 +1095,7 @@ class AplicacaoNotasFiscais(QObject):
                     "Pasta não informada",
                     (
                         "Selecione uma pasta "
-                        "contendo arquivos PDF."
+                        "contendo arquivos PDF ou XML."
                     ),
                 )
 
@@ -805,11 +1133,16 @@ class AplicacaoNotasFiscais(QObject):
                 "—",
                 "—",
                 "—",
+                "—",
+                "—",
             )
             return
 
         arquivos_pdf = list(
             pasta.rglob("*.pdf")
+        )
+        arquivos_xml = list(
+            pasta.rglob("*.xml")
         )
 
         caminho_json = (
@@ -817,6 +1150,9 @@ class AplicacaoNotasFiscais(QObject):
         )
         caminho_csv = (
             pasta / NOME_ARQUIVO_CSV
+        )
+        caminho_texto_ocr = (
+            pasta / NOME_ARQUIVO_TEXTO_OCR
         )
 
         quantidade_chaves = 0
@@ -844,6 +1180,10 @@ class AplicacaoNotasFiscais(QObject):
                 caminho_csv
             ),
             quantidade_chaves=quantidade_chaves,
+            quantidade_xml=len(arquivos_xml),
+            tamanho_texto_ocr=formatar_tamanho_arquivo(
+                caminho_texto_ocr
+            ),
         )
 
     # =========================================================================
@@ -876,13 +1216,17 @@ class AplicacaoNotasFiscais(QObject):
         arquivos_pdf = list(
             pasta.rglob("*.pdf")
         )
+        arquivos_xml = (
+            list(pasta.rglob("*.xml"))
+            if configuracao.get("processar_xml", True) else []
+        )
 
-        if not arquivos_pdf:
+        if not arquivos_pdf and not arquivos_xml:
             self.janela.mostrar_aviso(
-                "Nenhum PDF encontrado",
+                "Nenhum documento encontrado",
                 (
                     "A pasta selecionada não "
-                    "contém arquivos PDF."
+                    "contém arquivos PDF nem XML."
                 ),
             )
             return
@@ -1016,6 +1360,10 @@ class AplicacaoNotasFiscais(QObject):
                 "Processamento concluído com sucesso.\n\n"
                 f"PDFs encontrados: "
                 f"{resultado['quantidade_pdfs']}\n"
+                f"XMLs encontrados: "
+                f"{resultado.get('quantidade_xml', 0)}\n"
+                f"Notas lidas de XML: "
+                f"{resultado.get('xml_processados', 0)}\n"
                 f"Novas chaves: "
                 f"{resultado['inseridas']}\n"
                 f"Já existentes: "
@@ -1087,6 +1435,26 @@ class AplicacaoNotasFiscais(QObject):
             texto_json
         )
 
+        caminho_texto_ocr = Path(
+            resultado.get(
+                "caminho_texto_ocr",
+                Path(resultado["pasta_raiz"]) / NOME_ARQUIVO_TEXTO_OCR,
+            )
+        )
+        self.janela.exibir_texto_ocr(
+            self._ler_texto_ocr_resumido(caminho_texto_ocr)
+        )
+
+        caminho_xml_json = Path(
+            resultado.get(
+                "caminho_xml_json",
+                Path(resultado["pasta_raiz"]) / NOME_ARQUIVO_XML_JSON,
+            )
+        )
+        self.janela.exibir_xml_json(
+            self._ler_resumo_xml_json(caminho_xml_json)
+        )
+
         cabecalhos, linhas = (
             self._ler_csv_para_tabela(
                 Path(resultado["caminho_csv"])
@@ -1112,6 +1480,8 @@ class AplicacaoNotasFiscais(QObject):
             csv_disponivel=Path(
                 resultado["caminho_csv"]
             ).exists(),
+            texto_ocr_disponivel=caminho_texto_ocr.exists(),
+            xml_disponivel=caminho_xml_json.exists(),
         )
 
     def _montar_resumo(
@@ -1128,8 +1498,14 @@ class AplicacaoNotasFiscais(QObject):
                 f"{resultado['quantidade_pdfs']}"
             ),
             (
+                "XMLs encontrados: "
+                f"{resultado.get('quantidade_xml', 0)} "
+                f"(lidos: {resultado.get('xml_processados', 0)}, "
+                f"falhas: {resultado.get('xml_falhas', 0)})"
+            ),
+            (
                 "PDFs com chave válida: "
-                f"{resultado['quantidade_pdfs'] - resultado['falhas']}"
+                f"{resultado['quantidade_pdfs'] - resultado.get('falhas_pdf', resultado['falhas'])}"
             ),
             (
                 "Novas chaves: "
@@ -1173,6 +1549,24 @@ class AplicacaoNotasFiscais(QObject):
                 f"{resultado['caminho_csv']}"
             ),
         ]
+
+        caminho_xml_json = Path(
+            resultado.get("caminho_xml_json", "")
+        )
+        if resultado.get("quantidade_xml") and caminho_xml_json.exists():
+            linhas.append(
+                "JSON de XML: "
+                f"{resultado['caminho_xml_json']}"
+            )
+
+        caminho_texto_ocr = Path(
+            resultado.get("caminho_texto_ocr", "")
+        )
+        if caminho_texto_ocr.exists():
+            linhas.append(
+                "JSON do texto OCR: "
+                f"{resultado['caminho_texto_ocr']}"
+            )
 
         caminho_relatorio = Path(
             resultado["caminho_relatorio"]
@@ -1228,6 +1622,188 @@ class AplicacaoNotasFiscais(QObject):
                 "Não foi possível carregar "
                 f"o JSON:\n{erro}"
             )
+
+    def _ler_texto_ocr_resumido(
+        self,
+        caminho: Path,
+        limite_por_arquivo: int = 4000,
+    ) -> str:
+        """Prévia legível de ``ocr_textos.json`` (o arquivo completo é grande).
+
+        Mostra, por arquivo, os parâmetros de leitura, a qualidade e o texto
+        (truncado). Os itens com bbox/confiança ficam disponíveis no arquivo
+        completo, aberto pelo botão ao lado.
+        """
+        if not caminho.exists():
+            return (
+                "Nenhum JSON de texto OCR encontrado.\n"
+                f"Esperado em: {caminho}"
+            )
+
+        try:
+            with caminho.open("r", encoding="utf-8") as arquivo:
+                dados = json.load(arquivo)
+        except Exception as erro:  # noqa: BLE001
+            return f"Não foi possível carregar o JSON do OCR:\n{erro}"
+
+        arquivos = dados.get("arquivos")
+        if not isinstance(arquivos, dict):
+            arquivos = {
+                k: v for k, v in (dados or {}).items()
+                if isinstance(v, dict)
+            }
+
+        configuracao = dados.get("configuracao") or {}
+        linhas = [
+            "TEXTO DO OCR POR ARQUIVO",
+            "",
+            f"Arquivo: {caminho}",
+            (
+                "Atualizado em: "
+                f"{dados.get('atualizado_em') or dados.get('gerado_em')}"
+            ),
+            (
+                "Configuração: "
+                f"DPI={configuracao.get('dpi')} | "
+                f"max_side_len={configuracao.get('max_side_len')} | "
+                f"text_score={configuracao.get('text_score')} | "
+                f"OCR={configuracao.get('usar_ocr')}"
+            ),
+            f"Arquivos registrados: {len(arquivos)}",
+            "",
+        ]
+
+        if not arquivos:
+            linhas.append("(nenhum texto registrado)")
+            return "\n".join(linhas)
+
+        for nome in sorted(arquivos):
+            registro = arquivos.get(nome) or {}
+            linhas.append("=" * 78)
+            linhas.append(str(nome))
+            linhas.append(
+                "origem={origem} | paginas={paginas} | itens={itens} | "
+                "confianca_media={media} | minima={minima} | "
+                "baixa_confianca={baixa}".format(
+                    origem=registro.get("origem_texto"),
+                    paginas=registro.get("paginas"),
+                    itens=registro.get("quantidade_itens"),
+                    media=registro.get("confianca_media"),
+                    minima=registro.get("confianca_minima"),
+                    baixa=registro.get("itens_baixa_confianca"),
+                )
+            )
+
+            texto = registro.get("texto") or ""
+            if len(texto) > limite_por_arquivo:
+                texto = (
+                    texto[:limite_por_arquivo]
+                    + "\n... (texto truncado nesta prévia; "
+                      "abra o JSON completo ao lado)"
+                )
+            linhas.append(texto if texto else "(nenhum texto lido)")
+            linhas.append("")
+
+        return "\n".join(linhas)
+
+    def _ler_resumo_xml_json(
+        self,
+        caminho: Path,
+    ) -> str:
+        """Prévia legível de ``notas_fiscais_xml.json`` (dados só de XML)."""
+        if not caminho.exists():
+            return (
+                "Nenhum JSON de XML encontrado.\n"
+                f"Esperado em: {caminho}"
+            )
+
+        try:
+            with caminho.open("r", encoding="utf-8") as arquivo:
+                dados = json.load(arquivo)
+        except Exception as erro:  # noqa: BLE001
+            return f"Não foi possível carregar o JSON de XML:\n{erro}"
+
+        notas = dados.get("notas") or {}
+        falhas = dados.get("falhas") or []
+
+        linhas = [
+            "DADOS DE XML (fonte oficial da NF-e)",
+            "",
+            f"Arquivo: {caminho}",
+            f"Gerado em: {dados.get('gerado_em')}",
+            f"Notas: {len(notas)}",
+            f"Falhas: {len(falhas)}",
+            "",
+        ]
+
+        for chave in sorted(notas):
+            nota = notas.get(chave) or {}
+            emitente = nota.get("emitente") or {}
+            destinatario = nota.get("destinatario") or {}
+            linhas.append("=" * 78)
+            linhas.append(f"Chave: {chave}")
+            linhas.append(f"Arquivo: {nota.get('arquivo')}")
+            linhas.append(
+                "Número: {numero} | Série: {serie} | Emissão: {data} | "
+                "Valor: {valor}".format(
+                    numero=nota.get("numero_nota"),
+                    serie=nota.get("serie"),
+                    data=nota.get("data_emissao"),
+                    valor=nota.get("valor_da_nota"),
+                )
+            )
+            linhas.append(
+                "Emitente: {nome} ({cnpj})".format(
+                    nome=emitente.get("razao_social"),
+                    cnpj=emitente.get("cnpj_cpf"),
+                )
+            )
+            linhas.append(
+                "Destinatário: {nome} ({cnpj})".format(
+                    nome=destinatario.get("nome"),
+                    cnpj=destinatario.get("cnpj_cpf"),
+                )
+            )
+            linhas.append(
+                "Peso bruto: {bruto} kg | Peso líquido: {liquido} kg | "
+                "Volume: {volume} L".format(
+                    bruto=nota.get("peso_bruto"),
+                    liquido=nota.get("peso_liquido"),
+                    volume=nota.get("volume_litros"),
+                )
+            )
+            linhas.append(
+                f"Status: {nota.get('status_extracao')} | "
+                f"Revisão manual: {nota.get('revisao_manual')}"
+            )
+
+            produtos = nota.get("produtos") or []
+            linhas.append(f"Produtos: {len(produtos)}")
+            for indice, produto in enumerate(produtos, 1):
+                linhas.append(
+                    "  {indice}. {codigo} | {descricao} | "
+                    "{quantidade} {unidade} | total {total}".format(
+                        indice=indice,
+                        codigo=produto.get("codigo"),
+                        descricao=produto.get("descricao"),
+                        quantidade=produto.get("quantidade"),
+                        unidade=produto.get("unidade"),
+                        total=produto.get("valor_total"),
+                    )
+                )
+
+            for alerta in nota.get("alertas") or []:
+                linhas.append(f"  ! {alerta}")
+            linhas.append("")
+
+        if falhas:
+            linhas.append("FALHAS")
+            for falha in falhas:
+                linhas.append(
+                    f"- {falha.get('arquivo')}: {falha.get('motivo')}"
+                )
+
+        return "\n".join(linhas)
 
     def _ler_csv_para_tabela(
         self,
@@ -1315,6 +1891,54 @@ class AplicacaoNotasFiscais(QObject):
             "caminho_csv",
             "CSV",
         )
+
+    @Slot()
+    def abrir_texto_ocr(self) -> None:
+        if not self.ultimo_resultado:
+            return
+
+        caminho = Path(
+            self.ultimo_resultado.get(
+                "caminho_texto_ocr",
+                Path(self.ultimo_resultado["pasta_raiz"])
+                / NOME_ARQUIVO_TEXTO_OCR,
+            )
+        )
+
+        try:
+            abrir_caminho(caminho)
+        except Exception as erro:  # noqa: BLE001
+            self.janela.mostrar_erro(
+                "Erro",
+                (
+                    "Não foi possível abrir o JSON "
+                    f"do texto OCR:\n{erro}"
+                ),
+            )
+
+    @Slot()
+    def abrir_xml_json(self) -> None:
+        if not self.ultimo_resultado:
+            return
+
+        caminho = Path(
+            self.ultimo_resultado.get(
+                "caminho_xml_json",
+                Path(self.ultimo_resultado["pasta_raiz"])
+                / NOME_ARQUIVO_XML_JSON,
+            )
+        )
+
+        try:
+            abrir_caminho(caminho)
+        except Exception as erro:  # noqa: BLE001
+            self.janela.mostrar_erro(
+                "Erro",
+                (
+                    "Não foi possível abrir o JSON "
+                    f"de XML:\n{erro}"
+                ),
+            )
 
     def _abrir_arquivo_resultado(
         self,

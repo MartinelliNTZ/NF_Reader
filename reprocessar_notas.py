@@ -32,9 +32,13 @@ DIRETORIO_BASE = Path(__file__).resolve().parent
 if str(DIRETORIO_BASE) not in sys.path:
     sys.path.insert(0, str(DIRETORIO_BASE))
 
+from core.leitura_documento import MAX_SIDE_LEN_PADRAO, TEXT_SCORE_PADRAO
+
 NOME_JSON = "notas_fiscais.json"
 NOME_CSV = "notas_fiscais.csv"
 NOME_RELATORIO = "relatorio_normalizacao.txt"
+NOME_XML_JSON = "notas_fiscais_xml.json"
+NOME_TEXTO_OCR = "ocr_textos.json"
 
 
 def _progresso(percentual, mensagem):
@@ -47,7 +51,16 @@ def main(argv=None) -> int:
     parser.add_argument("pasta", nargs="?", default=str(DIRETORIO_BASE),
                         help="Pasta raiz com os PDFs (padrao: a do script).")
     parser.add_argument("--dpi", type=int, default=300)
+    parser.add_argument("--max-side-len", type=int,
+                        default=int(MAX_SIDE_LEN_PADRAO),
+                        help="Maior lado da imagem no OCR (px). O padrao "
+                             "interno do RapidOCR (2000) reduz a pagina.")
+    parser.add_argument("--text-score", type=float,
+                        default=float(TEXT_SCORE_PADRAO),
+                        help="Confianca minima do texto reconhecido.")
     parser.add_argument("--sem-ocr", action="store_true")
+    parser.add_argument("--sem-xml", action="store_true",
+                        help="Nao processar arquivos XML da NF-e.")
     parser.add_argument("--sem-backup", action="store_true",
                         help="Nao faz backup dos artefatos existentes.")
     args = parser.parse_args(argv)
@@ -63,7 +76,8 @@ def main(argv=None) -> int:
         carimbo = time.strftime("%Y%m%d_%H%M%S")
         backup = pasta / f"_backup_antes_{carimbo}"
         backup.mkdir(exist_ok=True)
-        for nome in (NOME_JSON, NOME_CSV, NOME_RELATORIO):
+        for nome in (NOME_JSON, NOME_CSV, NOME_RELATORIO, NOME_XML_JSON,
+                     NOME_TEXTO_OCR):
             origem = pasta / nome
             if origem.exists():
                 shutil.copy2(origem, backup / nome)
@@ -76,6 +90,9 @@ def main(argv=None) -> int:
     inicio = time.time()
     resultado = processar_pasta(pasta, usar_ocr=not args.sem_ocr, dpi=args.dpi,
                                 apenas_adicionar=False,
+                                processar_xml=not args.sem_xml,
+                                ocr_max_side_len=args.max_side_len,
+                                ocr_text_score=args.text_score,
                                 callback_progresso=_progresso)
     print("Duracao: %.1f s" % (time.time() - inicio))
     print(json.dumps(resultado, ensure_ascii=False, indent=2, default=str))

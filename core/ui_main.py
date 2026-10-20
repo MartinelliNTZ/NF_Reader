@@ -27,6 +27,7 @@ from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -174,6 +175,8 @@ class JanelaPrincipal(QMainWindow):
     abrir_pasta_solicitado = Signal()
     abrir_json_solicitado = Signal()
     abrir_csv_solicitado = Signal()
+    abrir_texto_ocr_solicitado = Signal()
+    abrir_xml_json_solicitado = Signal()
 
     def __init__(
         self,
@@ -185,7 +188,7 @@ class JanelaPrincipal(QMainWindow):
         self._processando = False
 
         self.setWindowTitle(
-            "Leitor de Notas Fiscais - PDF para JSON e CSV"
+            "Leitor de Notas Fiscais - PDF/XML para JSON e CSV"
         )
         self.resize(1280, 820)
         self.setMinimumSize(980, 680)
@@ -217,12 +220,14 @@ class JanelaPrincipal(QMainWindow):
         titulo = QLabel("🧾 Leitor de Notas Fiscais")
         titulo.setObjectName("tituloPrincipal")
 
-        subtitulo = QLabel("PDF de NF-e/DANFE → JSON + CSV")
+        subtitulo = QLabel("PDF de NF-e/DANFE e XML de NF-e → JSON + CSV")
         subtitulo.setObjectName("subtituloPrincipal")
 
         descricao = QLabel(
-            "Selecione uma pasta com os PDFs. O programa também pesquisa "
-            "subpastas e salva os arquivos consolidados na própria pasta."
+            "Selecione uma pasta com os PDFs e/ou XMLs. O programa também "
+            "pesquisa subpastas e salva os arquivos consolidados na própria "
+            "pasta (incluindo o texto do OCR e os dados de XML em JSONs "
+            "separados)."
         )
         descricao.setWordWrap(True)
         descricao.setObjectName("descricaoPrincipal")
@@ -322,21 +327,88 @@ class JanelaPrincipal(QMainWindow):
         )
         self.checkbox_texto_ocr_csv.setChecked(False)
         self.checkbox_texto_ocr_csv.setToolTip(
-            "Inclui o texto completo extraído no CSV."
+            "Inclui o texto completo extraído no CSV (usa o JSON externo do "
+            "OCR quando o texto não estiver no JSON principal)."
+        )
+
+        self.checkbox_xml = QCheckBox("Processar XML de NF-e")
+        self.checkbox_xml.setChecked(True)
+        self.checkbox_xml.setToolTip(
+            "Lê os arquivos .xml da pasta e grava notas_fiscais_xml.json "
+            "(somente dados de XML)."
+        )
+
+        self.checkbox_texto_ocr_json = QCheckBox(
+            "Gerar JSON externo do texto OCR"
+        )
+        self.checkbox_texto_ocr_json.setChecked(True)
+        self.checkbox_texto_ocr_json.setToolTip(
+            "Grava ocr_textos.json com o texto, os itens (bbox/confiança) e a "
+            "qualidade da leitura de CADA arquivo."
+        )
+
+        self.checkbox_texto_ocr_json_principal = QCheckBox(
+            "Salvar 'texto_ocr' também no JSON principal"
+        )
+        self.checkbox_texto_ocr_json_principal.setChecked(False)
+        self.checkbox_texto_ocr_json_principal.setToolTip(
+            "Mantém o texto completo dentro de notas_fiscais.json (duplica o "
+            "conteúdo do JSON externo)."
+        )
+
+        self.checkbox_forcar_ocr = QCheckBox(
+            "Forçar OCR mesmo com texto nativo"
+        )
+        self.checkbox_forcar_ocr.setChecked(False)
+        self.checkbox_forcar_ocr.setToolTip(
+            "Ignora o texto embutido no PDF e refaz a leitura por OCR "
+            "(mais lento; útil para conferir documentos)."
         )
 
         layout_opcoes.addWidget(self.checkbox_ocr)
         layout_opcoes.addWidget(self.checkbox_apenas_adicionar)
         layout_opcoes.addWidget(self.checkbox_texto_ocr_csv)
+        layout_opcoes.addWidget(self.checkbox_xml)
+        layout_opcoes.addWidget(self.checkbox_texto_ocr_json)
+        layout_opcoes.addWidget(self.checkbox_texto_ocr_json_principal)
+        layout_opcoes.addWidget(self.checkbox_forcar_ocr)
 
         layout_opcoes.addWidget(QLabel("DPI do OCR"))
-
         self.campo_dpi = QSpinBox()
-        self.campo_dpi.setRange(150, 600)
+        self.campo_dpi.setRange(150, 900)
         self.campo_dpi.setSingleStep(50)
         self.campo_dpi.setValue(300)
-
+        self.campo_dpi.setToolTip(
+            "Resolução do PDF renderizado antes do OCR. Acima de 400 o ganho "
+            "depende do limite de resolução abaixo."
+        )
         layout_opcoes.addWidget(self.campo_dpi)
+
+        layout_opcoes.addWidget(QLabel("Limite de resolução do OCR (px)"))
+        self.campo_max_side = QSpinBox()
+        self.campo_max_side.setRange(1000, 8000)
+        self.campo_max_side.setSingleStep(250)
+        self.campo_max_side.setValue(4000)
+        self.campo_max_side.setToolTip(
+            "Maior lado da imagem enviada ao RapidOCR. O padrão interno dele "
+            "é 2000 px (reduzia um A4 a 300 dpi); 4000 preserva a página "
+            "inteira e 6000+ preserva 600 dpi (mais lento)."
+        )
+        layout_opcoes.addWidget(self.campo_max_side)
+
+        layout_opcoes.addWidget(QLabel("Confiança mínima do OCR"))
+        self.campo_text_score = QDoubleSpinBox()
+        self.campo_text_score.setRange(0.05, 0.99)
+        self.campo_text_score.setSingleStep(0.05)
+        self.campo_text_score.setDecimals(2)
+        self.campo_text_score.setValue(0.50)
+        self.campo_text_score.setToolTip(
+            "Confiança mínima para aceitar um texto reconhecido. Valores "
+            "baixos recuperam mais texto (com mais ruído); altos descartam "
+            "leituras duvidosas."
+        )
+        layout_opcoes.addWidget(self.campo_text_score)
+
         layout_opcoes.addSpacing(8)
 
         # ---------------------------------------------------------------------
@@ -400,19 +472,27 @@ class JanelaPrincipal(QMainWindow):
         self.rotulo_quantidade_pdfs = QLabel(
             "PDFs encontrados: —"
         )
+        self.rotulo_xml_encontrados = QLabel(
+            "XMLs encontrados: —"
+        )
         self.rotulo_json_existente = QLabel(
             "JSON existente: —"
         )
         self.rotulo_csv_existente = QLabel(
             "CSV existente: —"
         )
+        self.rotulo_texto_ocr_existente = QLabel(
+            "Texto OCR (JSON): —"
+        )
         self.rotulo_chaves_existentes = QLabel(
             "Chaves existentes: —"
         )
 
         layout_opcoes.addWidget(self.rotulo_quantidade_pdfs)
+        layout_opcoes.addWidget(self.rotulo_xml_encontrados)
         layout_opcoes.addWidget(self.rotulo_json_existente)
         layout_opcoes.addWidget(self.rotulo_csv_existente)
+        layout_opcoes.addWidget(self.rotulo_texto_ocr_existente)
         layout_opcoes.addWidget(self.rotulo_chaves_existentes)
 
         layout_opcoes.addStretch(1)
@@ -522,6 +602,64 @@ class JanelaPrincipal(QMainWindow):
         layout_json.addWidget(self.texto_json)
 
         self.abas.addTab(aba_json, "JSON")
+
+        # Texto OCR (JSON externo)
+        aba_texto_ocr = QWidget()
+        layout_texto_ocr = QVBoxLayout(aba_texto_ocr)
+
+        botoes_texto_ocr = QHBoxLayout()
+
+        self.botao_abrir_texto_ocr = QPushButton(
+            "Abrir ocr_textos.json"
+        )
+        self.botao_abrir_texto_ocr.setEnabled(False)
+        self.botao_abrir_texto_ocr.clicked.connect(
+            self.abrir_texto_ocr_solicitado.emit
+        )
+
+        botoes_texto_ocr.addWidget(self.botao_abrir_texto_ocr)
+        botoes_texto_ocr.addStretch(1)
+
+        self.texto_ocr_visual = QPlainTextEdit()
+        self.texto_ocr_visual.setReadOnly(True)
+        self.texto_ocr_visual.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.NoWrap
+        )
+        self.texto_ocr_visual.setFont(fonte_mono)
+
+        layout_texto_ocr.addLayout(botoes_texto_ocr)
+        layout_texto_ocr.addWidget(self.texto_ocr_visual)
+
+        self.abas.addTab(aba_texto_ocr, "Texto OCR")
+
+        # XML (JSON exclusivo de XML)
+        aba_xml = QWidget()
+        layout_xml = QVBoxLayout(aba_xml)
+
+        botoes_xml = QHBoxLayout()
+
+        self.botao_abrir_xml_json = QPushButton(
+            "Abrir notas_fiscais_xml.json"
+        )
+        self.botao_abrir_xml_json.setEnabled(False)
+        self.botao_abrir_xml_json.clicked.connect(
+            self.abrir_xml_json_solicitado.emit
+        )
+
+        botoes_xml.addWidget(self.botao_abrir_xml_json)
+        botoes_xml.addStretch(1)
+
+        self.texto_xml_visual = QPlainTextEdit()
+        self.texto_xml_visual.setReadOnly(True)
+        self.texto_xml_visual.setLineWrapMode(
+            QPlainTextEdit.LineWrapMode.NoWrap
+        )
+        self.texto_xml_visual.setFont(fonte_mono)
+
+        layout_xml.addLayout(botoes_xml)
+        layout_xml.addWidget(self.texto_xml_visual)
+
+        self.abas.addTab(aba_xml, "XML")
 
         # CSV
         aba_csv = QWidget()
@@ -654,7 +792,17 @@ class JanelaPrincipal(QMainWindow):
             "incluir_texto_ocr_csv": (
                 self.checkbox_texto_ocr_csv.isChecked()
             ),
+            "processar_xml": self.checkbox_xml.isChecked(),
+            "gerar_texto_ocr_json": (
+                self.checkbox_texto_ocr_json.isChecked()
+            ),
+            "incluir_texto_ocr_json": (
+                self.checkbox_texto_ocr_json_principal.isChecked()
+            ),
+            "forcar_ocr": self.checkbox_forcar_ocr.isChecked(),
             "dpi": self.campo_dpi.value(),
+            "ocr_max_side_len": self.campo_max_side.value(),
+            "ocr_text_score": self.campo_text_score.value(),
             "campos_csv": self.campos_csv_selecionados(),
         }
 
@@ -668,15 +816,23 @@ class JanelaPrincipal(QMainWindow):
         tamanho_json: str,
         tamanho_csv: str,
         quantidade_chaves: int | str,
+        quantidade_xml: int | str = "—",
+        tamanho_texto_ocr: str = "—",
     ) -> None:
         self.rotulo_quantidade_pdfs.setText(
             f"PDFs encontrados: {quantidade_pdfs}"
+        )
+        self.rotulo_xml_encontrados.setText(
+            f"XMLs encontrados: {quantidade_xml}"
         )
         self.rotulo_json_existente.setText(
             f"JSON existente: {tamanho_json}"
         )
         self.rotulo_csv_existente.setText(
             f"CSV existente: {tamanho_csv}"
+        )
+        self.rotulo_texto_ocr_existente.setText(
+            f"Texto OCR (JSON): {tamanho_texto_ocr}"
         )
         self.rotulo_chaves_existentes.setText(
             f"Chaves existentes: {quantidade_chaves}"
@@ -696,7 +852,13 @@ class JanelaPrincipal(QMainWindow):
         self.checkbox_ocr.setEnabled(habilitado)
         self.checkbox_apenas_adicionar.setEnabled(habilitado)
         self.checkbox_texto_ocr_csv.setEnabled(habilitado)
+        self.checkbox_xml.setEnabled(habilitado)
+        self.checkbox_texto_ocr_json.setEnabled(habilitado)
+        self.checkbox_texto_ocr_json_principal.setEnabled(habilitado)
+        self.checkbox_forcar_ocr.setEnabled(habilitado)
         self.campo_dpi.setEnabled(habilitado)
+        self.campo_max_side.setEnabled(habilitado)
+        self.campo_text_score.setEnabled(habilitado)
         self.botao_marcar_todos_campos.setEnabled(habilitado)
         self.botao_limpar_campos.setEnabled(habilitado)
         self.moldura_campos.setEnabled(habilitado)
@@ -749,6 +911,18 @@ class JanelaPrincipal(QMainWindow):
         texto: str,
     ) -> None:
         self.texto_json.setPlainText(texto)
+
+    def exibir_texto_ocr(
+        self,
+        texto: str,
+    ) -> None:
+        self.texto_ocr_visual.setPlainText(texto)
+
+    def exibir_xml_json(
+        self,
+        texto: str,
+    ) -> None:
+        self.texto_xml_visual.setPlainText(texto)
 
     def exibir_csv(
         self,
@@ -819,12 +993,20 @@ class JanelaPrincipal(QMainWindow):
         self,
         json_disponivel: bool,
         csv_disponivel: bool,
+        texto_ocr_disponivel: bool = False,
+        xml_disponivel: bool = False,
     ) -> None:
         self.botao_abrir_json.setEnabled(
             json_disponivel
         )
         self.botao_abrir_csv.setEnabled(
             csv_disponivel
+        )
+        self.botao_abrir_texto_ocr.setEnabled(
+            texto_ocr_disponivel
+        )
+        self.botao_abrir_xml_json.setEnabled(
+            xml_disponivel
         )
 
     def limpar_resultados(self) -> None:
@@ -835,6 +1017,8 @@ class JanelaPrincipal(QMainWindow):
 
         self.texto_resumo.clear()
         self.texto_json.clear()
+        self.texto_ocr_visual.clear()
+        self.texto_xml_visual.clear()
 
         self.tabela_csv.clear()
         self.tabela_csv.setRowCount(0)
@@ -1010,6 +1194,7 @@ class JanelaPrincipal(QMainWindow):
 
             QLineEdit,
             QSpinBox,
+            QDoubleSpinBox,
             QPlainTextEdit,
             QTableWidget {
                 background-color: #151718;
@@ -1034,8 +1219,14 @@ class JanelaPrincipal(QMainWindow):
                 padding: 5px 8px;
             }
 
+            QDoubleSpinBox {
+                min-height: 23px;
+                padding: 5px 8px;
+            }
+
             QLineEdit:focus,
             QSpinBox:focus,
+            QDoubleSpinBox:focus,
             QPlainTextEdit:focus,
             QTableWidget:focus {
                 border: 1px solid #E0B83F;
