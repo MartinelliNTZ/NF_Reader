@@ -12,6 +12,8 @@ from pathlib import Path
 
 
 # Formato: major.minor.correcao.build.
+BUILD_ATUAL = 125
+VERSAO_SOFTWARE = "0.2.0.0"
 VERSAO_SOFTWARE = "0.2.0.0"
 
 DIRETORIO_BASE = Path(__file__).resolve().parent.parent

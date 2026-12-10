@@ -1,5 +1,11 @@
 NFReader - Changelog
 
+Versao 0.2.0.125 - 10/12/2026 11:06:44 (America/Sao_Paulo)
+- Criado o agente específico do NFReader em docs/skill para orientar a
+  construção do software, contratos de extração, testes e manutenção.
+- Definido o build atual 125, com regra de incremento obrigatório a cada
+  alteração e versão correspondente registrada no Config e nas preferências.
+
 Versao 0.2.0.0 - 10/12/2026 10:27:24 (America/Sao_Paulo)
 - Corrigida a reconstrução de chaves de acesso em blocos separados, com
   validação dos 44 dígitos, dígito verificador e confirmação cruzada.
