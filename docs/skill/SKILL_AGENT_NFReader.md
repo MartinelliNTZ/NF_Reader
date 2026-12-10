@@ -45,24 +45,26 @@ exportação CSV/JSON e processamento incremental.
 
 ## Versionamento e build
 
-O formato oficial é `major.minor.correcao.build`.
+Versão e build são identificadores independentes.
 
-- A versão oficial fica em `core/Config.py`, na constante
-  `VERSAO_SOFTWARE`.
-- O número do build fica em `BUILD_ATUAL` no mesmo arquivo.
-- O build atual deste agente é **125** e a versão correspondente é
-  `0.2.0.125`.
-- Toda mudança de código, configuração, contrato, interface ou extração deve
-  aumentar o build em pelo menos 1. A próxima alteração deve usar o build
-  `126`, salvo decisão explícita do usuário.
+- A versão funcional fica em `core/Config.py`, na constante
+  `VERSAO_SOFTWARE`, usando quatro componentes: `major.minor.nivel.correcao`.
+- O número sequencial do build fica em `BUILD_ATUAL` no mesmo arquivo.
+- O estado atual é **versão `0.2.0.0`, build `125`**.
+- Toda mudança aumenta o build exatamente em 1, independentemente do tamanho
+  da mudança.
+- Uma mudança pequena no build 125 produz **build 126** e versão **`0.2.0.1`**.
+- Uma mudança maior no build 126 produz **build 127** e versão **`0.2.1.0`**.
+- Uma mudança ainda maior no build 127 produz **build 128** e versão
+  **`0.3.0.0`**.
+- Ao aumentar o terceiro componente, zerar o quarto. Ao aumentar o segundo,
+  zerar o terceiro e o quarto. Os componentes superiores só aumentam quando o
+  nível da mudança exigir.
 - A cada alteração, atualizar `VERSAO_SOFTWARE`, `BUILD_ATUAL`, a versão em
   `preferences.json` quando ela estiver registrada e uma entrada no topo de
   `docs/changelog.txt`.
-- Cada entrada do changelog deve conter versão, data, hora no fuso
-  `America/Sao_Paulo` e resumo objetivo da mudança.
-- Mudanças incompatíveis aumentam `major`; funcionalidades compatíveis
-  aumentam `minor`; correções aumentam `correcao`; alterações de implementação
-  e manutenção aumentam `build`.
+- Cada entrada do changelog deve informar separadamente a versão, o build, a
+  data, a hora no fuso `America/Sao_Paulo` e o resumo objetivo da mudança.
 
 ## Fluxo obrigatório de alteração
 
