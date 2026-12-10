@@ -11,6 +11,7 @@ import unittest
 from core.normalizar_numeros import (STATUS_LIMPIO, STATUS_OK, STATUS_VACIO,
                                      _interpretar_decimal_final,
                                      normalizar_campo_valor,
+                                     normalizar_campos_numericos,
                                      normalizar_numero)
 
 
@@ -61,6 +62,17 @@ class TestResgateDeValorForaDoRango(unittest.TestCase):
         self.assertEqual(_interpretar_decimal_final("48.000,000"), 48000.0)
         self.assertIsNone(_interpretar_decimal_final("1.000"))
         self.assertIsNone(_interpretar_decimal_final(None))
+
+    def test_tonelada_ambigua_confirmada_pelo_peso_liquido(self):
+        info = {
+            "arquivo": "teste.pdf", "chave_de_acesso": None,
+            "peso_liquido": "48.946.000", "peso_bruto": "49.020,000",
+            "produtos": [{"unidade": "TO", "quantidade": "48,946",
+                          "valor_unitario": "5.285.52",
+                          "valor_total": "258.705.09"}],
+        }
+        normalizar_campos_numericos(info)
+        self.assertAlmostEqual(info["produtos"][0]["quantidade"], 48.946)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,17 @@
 NFReader - Changelog
 
+Versao 0.2.0.0 - 10/12/2026 10:27:24 (America/Sao_Paulo)
+- Corrigida a reconstrução de chaves de acesso em blocos separados, com
+  validação dos 44 dígitos, dígito verificador e confirmação cruzada.
+- Melhorada a leitura espacial de datas, número da NF, valores, pesos bruto e
+  líquido, unidades comerciais e células numéricas coladas pelo OCR.
+- Corrigidos layouts de produtos deformados, tabelas em múltiplas páginas,
+  títulos de seção incompletos e separação entre item, impostos e observações.
+- Adicionada a confirmação de toneladas pela relação quantidade/peso líquido,
+  preservando a conversão derivada para kg.
+- Incluídos testes de regressão para os layouts fragmentados observados na OS
+  039.
+
 Versao 0.1.0.0 - 10/12/2026 08:55:49 (America/Sao_Paulo)
 - Centralizadas a versao do software, o caminho de preferencias e os valores
   padrao em core/Config.py.

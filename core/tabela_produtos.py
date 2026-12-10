@@ -115,9 +115,19 @@ SECOES = {
     "produtos": ("dadosdoproduto", "dadosdoprodutos", "dadosdosprodutos",
                  "dadosdoprodutoservicos", "dadosdoprodutoservico",
                  "dadosdosprodutoservicos", "datosdoproduto",
-                 "dadosdoprodutoservicios", "dadosdelproducto"),
+                 "dadosdoprodutoservicios", "dadosdelproducto",
+                 "dadosprodutoservico", "dadosprodutoservicos",
+                 "dadosdosprodutosservicos", "didosdoproduto",
+                 "dadosdoprodutoservco", "adosdosprodutoservicos",
+                 "adosdosprodutosservicos", "transportadosdadosdoproduto",
+                 "transportacosdadosdoproduto", "transportacosdacosdoproduto",
+                 # deformacoes observadas nos JSON brutos da OS 039
+                 "oadosdoprodutoiseryico", "oadosdoprodutoiservico",
+                 "dadosdoprodutoiseryico", "dadosdoprodutoiservico"),
     "adicionais": ("dadosadicionais", "datosadicionales",
-                   "informacoescomplementares"),
+                   "informacoescomplementares", "valortotaldosservicos",
+                   "valortotaldosservico", "valortotalposservicos",
+                   "reservadoaofisco"),
     "destinatario": ("destinatarioremetente", "destinatario"),
     "transporte": ("transportadorvolumestransportados", "transportador"),
     "emitente": ("identificacaodoemitente", "emitente"),
@@ -144,22 +154,68 @@ def detectar_secoes(itens) -> dict:
 
 def regiao_produtos(itens) -> tuple:
     """Devolve (y_ini, y_fim, pagina) da tabela de produtos."""
-    ini = fim = None
-    pagina = None
+    regioes = regioes_produtos(itens)
+    return regioes[0] if regioes else (None, None, None)
+
+
+def regioes_produtos(itens) -> list:
+    """Localiza as tabelas de produtos página a página.
+
+    DANFEs longos repetem o cabeçalho da tabela em cada página. A versão
+    anterior guardava somente a primeira página e descartava os itens das
+    continuações, especialmente no lote de 2025.
+    """
+    por_pagina = {}
     for e in itens or []:
-        ct = compacto(e.get("texto"))
-        if not ct:
-            continue
-        if ini is None and any(r in ct for r in SECOES["produtos"]):
-            ini = e.get("y", 0.0)
-            pagina = e.get("pagina")
-        elif (ini is not None and fim is None
-              and any(r in ct for r in SECOES["adicionais"])
-              and e.get("y", 0.0) >= ini):
-            fim = e.get("y", 0.0)
-    if ini is None or fim is None or fim <= ini:
-        return None, None, pagina
-    return ini, fim, pagina
+        pagina = e.get("pagina", 1)
+        por_pagina.setdefault(pagina, []).append(e)
+    regioes = []
+    for pagina in sorted(por_pagina):
+        pagina_itens = sorted(por_pagina[pagina],
+                              key=lambda t: (t.get("y", 0.0), t.get("x", 0.0)))
+        inicios = [e for e in pagina_itens
+                   if any(r in compacto(e.get("texto"))
+                          for r in SECOES["produtos"])]
+        if not inicios:
+            # Plano B para OCR que perdeu completamente o titulo da secao:
+            # uma linha com DESCRICAO + NCM/CFOP/UN/QTDE e uma âncora espacial
+            # suficiente para localizar a tabela, sem depender de coordenada
+            # fixa do documento.
+            for linha in agrupar_linhas(pagina_itens):
+                nomes = {classificar_rotulo_coluna(e.get("texto"))
+                         for e in linha}
+                nomes.discard(None)
+                cabecalhos_dados = nomes & {"ncm", "cfop", "unidade",
+                                             "quantidade", "valor_total",
+                                             "valor_unitario", "codigo"}
+                if (len(cabecalhos_dados) >= 3
+                        and bool(nomes & {"ncm", "cfop"})):
+                    ancora = min(linha, key=lambda e: e.get("x", 0.0))
+                    inicios.append({"pagina": pagina,
+                                    "y": min(e.get("y", 0.0)
+                                              for e in linha),
+                                    "x": ancora.get("x", 0.0),
+                                    "texto": "cabecalho-produtos-inferido"})
+                    break
+        for indice, inicio in enumerate(inicios):
+            ini = inicio.get("y", 0.0)
+            fim = None
+            for e in pagina_itens:
+                if e.get("y", 0.0) <= ini:
+                    continue
+                ct = compacto(e.get("texto"))
+                if any(r in ct for r in SECOES["adicionais"]):
+                    fim = e.get("y", 0.0)
+                    break
+                if indice + 1 < len(inicios) and e is inicios[indice + 1]:
+                    fim = e.get("y", 0.0)
+                    break
+            if fim is None:
+                fim = max((e.get("y", 0.0) for e in pagina_itens),
+                          default=ini)
+            if fim > ini:
+                regioes.append((ini, fim, pagina))
+    return regioes
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +269,7 @@ LABELS_COLUNA = {
 # recuperar colunas cujo ROTULO o OCR perdeu: o valor "escorrega" para a
 # coluna vizinha e a ordem permite recoloca-lo no lugar certo.
 ORDEM_COLUNAS = ("codigo", "descricao", "ncm", "origem_cst", "cfop", "unidade",
-                 "quantidade", "valor_unitario", "desconto", "valor_total",
+                 "quantidade", "valor_unitario", "valor_total", "desconto",
                  "vtrib", "bc_icms", "valor_icms", "valor_ipi", "aliquota")
 _ORDEM_IDX = {nome: i for i, nome in enumerate(ORDEM_COLUNAS)}
 
@@ -279,8 +335,33 @@ def detectar_colunas(regiao) -> tuple:
     colunas = []
     marcados = set()
     vistos = set()
-    for e in sorted(regiao, key=lambda t: (t.get("y", 0.0), t.get("x", 0.0))):
-        nome = classificar_rotulo_coluna(e.get("texto"))
+    ordenados = sorted(regiao, key=lambda t: (t.get("y", 0.0),
+                                               t.get("x", 0.0)))
+
+    def campo_valor_em_duas_linhas(e):
+        """Resolve cabecalhos ``VALOR`` + ``UNIT/TOTAL/...`` empilhados."""
+        if compacto(e.get("texto")) != "valor":
+            return None
+        alvos = {
+            "unit": "valor_unitario", "unitario": "valor_unitario",
+            "total": "valor_total", "desc": "desconto",
+            "desconto": "desconto", "icms": "valor_icms",
+            "ipi": "valor_ipi",
+        }
+        vizinhos = sorted(
+            (o for o in ordenados if o is not e
+             and abs(o.get("x", 0) - e.get("x", 0)) <= 42
+             and abs(o.get("y", 0) - e.get("y", 0)) <= 42),
+            key=lambda o: abs(o.get("y", 0) - e.get("y", 0)))
+        for viz in vizinhos:
+            alvo = alvos.get(compacto(viz.get("texto")))
+            if alvo:
+                return alvo
+        return None
+
+    for e in ordenados:
+        nome = campo_valor_em_duas_linhas(e) or classificar_rotulo_coluna(
+            e.get("texto"))
         if not nome:
             continue
         marcados.add(id(e))
@@ -335,6 +416,40 @@ def _atribuir_por_proximidade(tokens, colunas, limite) -> dict:
     return res
 
 
+def _expandir_celulas_numericas(tokens) -> list:
+    """Divide celulas numericas coladas usando a largura do bounding box.
+
+    Quando o OCR entrega ``quantidade / unitario / total`` como um unico
+    token, a posicao proporcional de cada grupo dentro de ``x0..x1`` recupera
+    as tres colunas sem depender do texto do emissor.
+    """
+    saida = []
+    for tok in tokens or []:
+        texto = str(tok.get("texto") or "")
+        grupos = list(re.finditer(r"\d+(?:[.,]\d+)*", texto))
+        x0, x1 = tok.get("x0"), tok.get("x1")
+        largura_bbox = (float(x1) - float(x0)
+                        if x0 is not None and x1 is not None else 0.0)
+        somente_numerico = bool(
+            re.fullmatch(r"[\d.,\s]+", texto.strip())
+            or (largura_bbox >= 180.0 and " " in texto
+                and re.fullmatch(r"[\d.,/\-\s]+", texto.strip())))
+        if (len(grupos) < 2 or not somente_numerico or x0 is None
+                or x1 is None or float(x1) <= float(x0)):
+            saida.append(tok)
+            continue
+        largura = float(x1) - float(x0)
+        for grupo in grupos:
+            novo = dict(tok)
+            centro = (grupo.start() + grupo.end()) / (2.0 * len(texto))
+            novo["texto"] = grupo.group(0)
+            novo["x"] = float(x0) + centro * largura
+            novo["x0"] = novo["x"]
+            novo["x1"] = novo["x"]
+            saida.append(novo)
+    return saida
+
+
 def atribuir_colunas(tokens, colunas, limite) -> dict:
     """Atribui cada token a uma coluna respeitando a ORDEM canonica da tabela.
 
@@ -347,6 +462,31 @@ def atribuir_colunas(tokens, colunas, limite) -> dict:
     """
     if not tokens or not colunas:
         return {}
+    # A âncora do cabecalho DESCRICAO costuma ficar centralizada (x=604),
+    # enquanto o texto começa bem à esquerda (x=382). Para texto alfabético,
+    # a área entre CODIGO e NCM é mais confiável que a distância ao centro.
+    desc_area = []
+    demais = []
+    c_desc = next((c for c in colunas if c["nome"] == "descricao"), None)
+    c_codigo = next((c for c in colunas if c["nome"] == "codigo"), None)
+    c_ncm = next((c for c in colunas if c["nome"] == "ncm"), None)
+    for tok in tokens:
+        texto = str(tok.get("texto") or "")
+        x = tok.get("x", 0.0)
+        eh_desc = (c_desc and c_ncm and c_codigo
+                   and any(c.isalpha() for c in texto)
+                   and not classificar_rotulo_coluna(texto)
+                   and c_codigo["x"] + 50.0 <= x <= c_ncm["x"] - 20.0)
+        (desc_area if eh_desc else demais).append(tok)
+    tokens = demais
+    tokens = _expandir_celulas_numericas(tokens)
+    resultado_area = {}
+    if desc_area:
+        resultado_area["descricao"] = [
+            (t.get("y", 0.0), t.get("x", 0.0), str(t.get("texto") or ""))
+            for t in desc_area]
+    if not tokens:
+        return resultado_area
     # o DP percorre os tokens da ESQUERDA para a direita: a ordem canonica so
     # faz sentido por x (a ordem de leitura do OCR e por y e depois x)
     tokens = sorted(tokens, key=lambda t: (t.get("x", 0.0), t.get("y", 0.0)))
@@ -368,7 +508,7 @@ def atribuir_colunas(tokens, colunas, limite) -> dict:
                 linha.append(d)
         custo.append(linha)
     if all(all(v == INF for v in linha) for linha in custo):
-        return {}
+        return resultado_area
     acc = [linha[:] for linha in custo]
     ant = [[None] * n for _ in tokens]
     for i in range(1, len(tokens)):
@@ -382,7 +522,10 @@ def atribuir_colunas(tokens, colunas, limite) -> dict:
                 ant[i][j] = melhor_k
     j = min(range(n), key=lambda k: acc[-1][k])
     if acc[-1][j] == INF:
-        return _atribuir_por_proximidade(tokens, colunas, limite)
+        res = _atribuir_por_proximidade(tokens, colunas, limite)
+        for nome, valores in resultado_area.items():
+            res.setdefault(nome, []).extend(valores)
+        return res
     idx = [j]
     for i in range(len(tokens) - 1, 0, -1):
         j = ant[i][j]
@@ -392,6 +535,8 @@ def atribuir_colunas(tokens, colunas, limite) -> dict:
     for tok, k in zip(tokens, idx):
         res.setdefault(cols[k]["nome"], []).append(
             (tok.get("y", 0.0), tok.get("x", 0.0), str(tok.get("texto") or "")))
+    for nome, valores in resultado_area.items():
+        res.setdefault(nome, []).extend(valores)
     return res
 
 
@@ -510,6 +655,14 @@ ROTULOS_SECAO_TABELA = (
     "dadosdoprodutoservico", "dadosdoprodutoservicos",
     "dadosdosprodutoservicos", "datosdoproduto", "datosdoprodutos",
     "dadosdelproducto", "dadosdoprodutoservicios", "dadosdosprodutoservicios",
+    "oadosdoprodutoiseryico", "oadosdoprodutoiservico",
+    "dadosdoprodutoiseryico", "dadosdoprodutoiservico",
+    "dadosprodutoservico", "dadosprodutoservicos", "dadosdosprodutosservicos",
+    "didosdoproduto", "dadosdoprodutoservco", "adosdosprodutoservicos",
+    "adosdosprodutosservicos", "transportadosdadosdoproduto",
+    "transportacosdadosdoproduto", "transportacosdacosdoproduto",
+    "valortotaldosservicos", "valortotaldosservico",
+    "valortotalposservicos", "reservadoaofisco",
     "dadosadicionais", "datosadicionales", "informacoescomplementares",
     "reservadoaofisco", "chavedeacesso", "calculoimposto", "transportador",
 )
@@ -538,6 +691,16 @@ def eh_observacao(texto) -> bool:
     com 'REG. MAPA' (observacao).
     """
     return bool(_RX_INICIO_OBS.match(str(texto or "")))
+
+
+def texto_administrativo(texto) -> bool:
+    """Identifica linhas de rodape/imposto que nao podem abrir produto."""
+    ct = compacto(texto)
+    return any(ct.startswith(prefixo) for prefixo in (
+        "calculodo", "calculo", "digita", "visto", "inscricaomunicipal",
+        "valor", "valortotal", "total", "issqn", "dadosadicionais",
+        "transportador", "observ", "lote", "naturezadaoperacao",
+        "formadepagamento", "reservadoaofisco"))
 
 
 def separar_observacao(texto_desc):
@@ -607,12 +770,12 @@ def campo_por_area(token, colunas) -> str | None:
 # ---------------------------------------------------------------------------
 
 RX_TOKEN_NUM = re.compile(r"\d+(?:[.,]\d+)*")
-RX_NCM = re.compile(r"^\d{8}$")
+RX_NCM = re.compile(r"^(?:\d{8}|\d{4}[./]\d{2}[./]\d{2})$")
 RX_CFOP = re.compile(r"^[1-7]\d{3}$")
 RX_ORIGEM = re.compile(r"^\d{1,3}/\d{1,2}$")
 RX_CODIGO = re.compile(r"^[A-Za-z]{1,4}\d{2,8}$")
 
-UNIDADES = {"TON", "TONS", "TN", "KG", "KGL", "KGS", "KGSC", "UN", "UND", "UNID",
+UNIDADES = {"TON", "TONS", "TN", "TO", "KG", "KGL", "KGS", "KGSC", "UN", "UND", "UNID",
             "UNI", "PC", "PCS", "L", "LT", "LTS", "LTR", "LITRO", "LITROS", "M",
             "M2", "M3", "SC", "CX", "GL", "BAG", "BIGBAG", "DZ", "FD", "BB",
             "DOSE", "HA", "ML", "T", "MIL", "G"}
@@ -665,7 +828,7 @@ def quebrar_token(texto) -> list:
     t = str(texto or "").strip()
     if not t:
         return []
-    blocos = t.split("|") if "|" in t else [t]
+    blocos = re.split(r"[|丨]", t)
     partes = []
     for b in blocos:
         b = b.strip()
@@ -883,10 +1046,13 @@ def montar_produto(bruto: dict, pagina=1) -> dict:
         # alguns emissores usam codigo puramente numerico
         bruto_codigo = _primeiro_por_padrao(cod_txt, re.compile(r"^\d{3,15}$"))
     codigo, codigo_original = normalizar_codigo(bruto_codigo)
+    ncm = _primeiro_por_padrao(junto("ncm"), RX_NCM)
+    if ncm:
+        ncm = re.sub(r"\D", "", ncm)
     prod = {
         "codigo": codigo,
         "codigo_original": codigo_original,
-        "ncm": _primeiro_por_padrao(junto("ncm"), RX_NCM),
+        "ncm": ncm,
         "cfop": _primeiro_por_padrao(junto("cfop"), RX_CFOP),
         "origem_cst": _primeiro_por_padrao(junto("origem_cst"), RX_ORIGEM),
         "unidade": None,
@@ -896,6 +1062,18 @@ def montar_produto(bruto: dict, pagina=1) -> dict:
         if u in UNIDADES:
             prod["unidade"] = u
             break
+    if prod["unidade"] is None:
+        # Alguns layouts colam CFOP e unidade no mesmo token
+        # (``6101丨TO``). A busca fica restrita às colunas fiscais da linha,
+        # nunca à descrição/observações, para não criar unidade a partir de
+        # texto livre.
+        for campo in ("cfop", "origem_cst", "codigo"):
+            for parte in quebrar_token(junto(campo)):
+                if parte.upper() in UNIDADES:
+                    prod["unidade"] = parte.upper()
+                    break
+            if prod["unidade"] is not None:
+                break
 
     num = resolver_numericos(cel)
     prod["quantidade"] = num["quantidade"]
@@ -974,6 +1152,7 @@ def extrair_produtos(itens, y_ini, y_fim, pagina, dpi=300.0, largura=None,
 
     produtos = []
     atual = None
+    pendente = None
     modo_obs = False
     for linha in linhas:
         tokens = [e for e in linha
@@ -1001,6 +1180,11 @@ def extrair_produtos(itens, y_ini, y_fim, pagina, dpi=300.0, largura=None,
         assinatura = bool("codigo" in cel or numericos >= 1
                           or "ncm" in cel or "unidade" in cel)
 
+        if texto_desc and texto_administrativo(texto_desc):
+            if atual is not None:
+                extrair_obs_adicionais(atual, texto_desc)
+            continue
+
         # (1) linha apenas de observacao - nunca e um item
         if not assinatura and (obs_colada or not desc_limpa
                                or eh_observacao(texto_desc)):
@@ -1012,6 +1196,17 @@ def extrair_produtos(itens, y_ini, y_fim, pagina, dpi=300.0, largura=None,
                         atual["_cel"].setdefault(n, []).extend(v)
             if desc_limpa or obs_colada:
                 modo_obs = True
+            continue
+        if atual is None and assinatura and not desc_limpa:
+            # Alguns DANFEs imprimem primeiro a linha numerica e somente na
+            # linha seguinte a descricao. Mantemos a evidencia curta pendente
+            # para anexá-la ao proximo texto comercial, em vez de descartá-la
+            # ou criar item a partir de imposto/observacao.
+            if any(n in cel for n in ("codigo", "ncm", "cfop", "unidade",
+                                      "quantidade", "valor_total")):
+                pendente = {"_cel": {}, "observacoes": []}
+                for n, v in cel.items():
+                    pendente["_cel"].setdefault(n, []).extend(v)
             continue
         if modo_obs and not assinatura:
             continue
@@ -1029,12 +1224,17 @@ def extrair_produtos(itens, y_ini, y_fim, pagina, dpi=300.0, largura=None,
         elif desc_limpa and (numericos >= 1 or "ncm" in cel
                              or "unidade" in cel):
             inicio = True
-        elif atual is None and len(compacto(desc_limpa)) >= 5:
+        elif (atual is None and len(compacto(desc_limpa)) >= 5
+              and not texto_administrativo(desc_limpa)):
             inicio = True
         if inicio:
             if atual is not None:
                 produtos.append(atual)
             atual = {"_cel": {}, "observacoes": []}
+            if pendente is not None:
+                for n, v in pendente.get("_cel", {}).items():
+                    atual["_cel"].setdefault(n, []).extend(v)
+                pendente = None
             if obs_colada:
                 extrair_obs_adicionais(atual, obs_colada)
             modo_obs = bool(obs_colada)
@@ -1061,18 +1261,16 @@ def extrair_produtos(itens, y_ini, y_fim, pagina, dpi=300.0, largura=None,
 
 def extrair_produtos_do_documento(itens, dpi=300.0, diagnostico=None) -> list:
     """Extrai os itens de TODAS as paginas da regiao de produtos do DANFE."""
-    ini, fim, pagina = regiao_produtos(itens)
-    if ini is None:
+    regioes = regioes_produtos(itens)
+    if not regioes:
         if diagnostico is not None:
             diagnostico["motivo_vazio"] = ("rotulos de secao de produtos/"
                                            "dados adicionais nao encontrados")
         return []
-    paginas = sorted({e.get("pagina", 1) for e in itens
-                      if ini <= e.get("y", 0.0) <= fim})
     xs = [e.get("x", 0.0) for e in itens]
     largura = (max(xs) - min(xs)) if xs else None
     produtos = []
-    for pag in paginas:
-        produtos.extend(extrair_produtos(itens, ini, fim, pag, dpi=dpi,
+    for ini, fim, pagina in regioes:
+        produtos.extend(extrair_produtos(itens, ini, fim, pagina, dpi=dpi,
                                         largura=largura, diagnostico=diagnostico))
     return produtos

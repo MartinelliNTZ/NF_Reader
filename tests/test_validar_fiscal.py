@@ -47,6 +47,33 @@ class TestChaveModulo11(unittest.TestCase):
 
 
 class TestChaveComEvidencia(unittest.TestCase):
+    def test_chave_em_blocos_separados_e_validada(self):
+        """Blocos espaciais do OCR devem virar uma chave fiscal única."""
+        blocos = "2120 1092 6606 0401 6852 5505 0000 0337 4410 6100 3246"
+        itens = [_item("CHAVEDEACESSO", x=1549.0, y=477.0),
+                 _item(blocos, x=1955.0, y=529.0)]
+        ctx = montar_contexto(cnpjs=["92.660.604/0168-52"], numero="33744",
+                              serie="50", data_emissao="17/10/2020",
+                              uf_emitente="MA")
+        res = escolher_chave(itens, ctx)
+        self.assertEqual(res["chave"],
+                         "21201092660604016852550500000337441061003246")
+        self.assertTrue(res["valida"])
+        self.assertEqual(res["faixas"][0]["origem"], "rotulo-abaixo")
+
+    def test_chave_em_varios_tokens_e_reconstruida(self):
+        """Quando cada grupo vem como token, X/Y preserva a ordem."""
+        grupos = "2120 1092 6606 0401 6852 5505 0000 0337 4410 6100 3246".split()
+        itens = [_item("CHAVEDEACESSO", x=1549.0, y=477.0)]
+        itens.extend(_item(grupo, x=1700.0 + 80.0 * i, y=529.0)
+                     for i, grupo in enumerate(grupos))
+        ctx = montar_contexto(cnpjs=["92.660.604/0168-52"], numero="33744",
+                              serie="50", data_emissao="17/10/2020",
+                              uf_emitente="MA")
+        res = escolher_chave(itens, ctx)
+        self.assertTrue(res["valida"])
+        self.assertEqual(res["faixas"][0]["origem"], "rotulo-blocos")
+
     def test_chave_valida_e_confirmada(self):
         av = avaliar_chave(CHAVE_8643, _ctx())
         self.assertTrue(av["valida"])

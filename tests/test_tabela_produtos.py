@@ -16,6 +16,7 @@ from tests.util_testes import (carregar_fixtures, item, itens_de_texto_ocr,
                                produtos_da_nota)
 from core.tabela_produtos import (classificar_rotulo_coluna,
                                   extrair_produtos_do_documento,
+                                  quebrar_token,
                                   recuperar_celulas_fiscais_coladas,
                                   regiao_produtos)
 
@@ -142,6 +143,14 @@ class TestTabelaSintetica(unittest.TestCase):
             self.assertEqual(classificar_rotulo_coluna(texto), esperado, texto)
         for texto in ("1234", "ICMSIPI", "Lote:IMP197022-Qtde:37:"):
             self.assertIsNone(classificar_rotulo_coluna(texto), texto)
+
+    def test_layout_ocr_com_secao_deformada_e_cfop_unidade_colados(self):
+        itens = [item("OADOS DO PRODUTOISERYICO", 100.0, 100.0),
+                 item("DADOSADICIONAIS", 100.0, 300.0)]
+        ini, fim, _pagina = regiao_produtos(itens)
+        self.assertEqual(ini, 100.0)
+        self.assertEqual(fim, 300.0)
+        self.assertEqual(quebrar_token("6101丨TO"), ["6101", "TO"])
 
     def test_cabecalho_descricao_longo_e_deformado(self):
         """O cabecalho da coluna mais larga do DANFE tem 25-35 letras.

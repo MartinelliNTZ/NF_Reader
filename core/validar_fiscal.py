@@ -51,8 +51,17 @@ CONFUSOES_OCR = {"O": "0", "o": "0", "Q": "0", "D": "0",
                  "S": "5", "s": "5", "B": "8", "Z": "2", "z": "2",
                  "G": "6", "g": "6", "T": "7"}
 
-# Caracteres aceitos ao recortar uma faixa candidata a chave no OCR.
-_RX_FAIXA_CHAVE = re.compile(r"[0-9OoQDIli|'SsBZzGgT]{30,}")
+# Caracteres aceitos ao recortar uma faixa candidata a chave no OCR. Alguns
+# motores devolvem a chave como um unico token com espacos/pontos/barras entre
+# blocos (ex.: ``2120 1092 6606 ...``), por isso os separadores fazem parte da
+# faixa, mas nunca sao convertidos em digitos.
+_RX_FAIXA_CHAVE = re.compile(
+    r"[0-9OoQDIli|'’SsBZzGgT]"
+    r"(?:[\s.,/|丨_\-]*[0-9OoQDIli|'’SsBZzGgT]){29,}"
+)
+_RX_BLOCO_CHAVE = re.compile(
+    r"[0-9OoQDIli|'’SsBZzGgT][0-9OoQDIli|'’SsBZzGgT\s.,/|丨_\-]*"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -184,11 +193,82 @@ def faixas_candidatas(itens) -> list:
                 "x": token.get("x"), "y": token.get("y"), "extra": extra,
             })
 
+    def registrar_blocos_vizinhos(rotulo):
+        """Reconstrói uma chave que chegou em vários tokens do OCR.
+
+        A chave costuma ficar numa linha única logo abaixo de ``CHAVE DE
+        ACESSO``. O agrupamento usa página, proximidade vertical e ordem X;
+        depois a validação estrutural/DV elimina sequências numéricas que
+        sejam CNPJ, protocolo ou valores da nota.
+        """
+        candidatos = []
+        for t in ordenados:
+            if t.get("pagina") != rotulo.get("pagina"):
+                continue
+            dy = t.get("y", 0) - rotulo.get("y", 0)
+            dx = t.get("x", 0) - rotulo.get("x", 0)
+            if dy < 8 or dy > 170 or dx < -900 or dx > 1700:
+                continue
+            texto = str(t.get("texto") or "").strip()
+            if not texto or not _RX_BLOCO_CHAVE.fullmatch(texto):
+                continue
+            digitos, _ = _digitos_de_faixa(texto)
+            if not (1 <= len(digitos) <= 16):
+                continue
+            candidatos.append(t)
+
+        if not candidatos:
+            return
+        # A linha da chave pode ter tokens com y levemente diferentes. Formam
+        # um grupo somente tokens que permanecem na mesma faixa horizontal.
+        grupos = []
+        for t in sorted(candidatos, key=lambda e: (e.get("y", 0),
+                                                   e.get("x", 0))):
+            colocado = False
+            for grupo in grupos:
+                if abs(t.get("y", 0) - grupo[-1].get("y", 0)) <= 24:
+                    grupo.append(t)
+                    colocado = True
+                    break
+            if not colocado:
+                grupos.append([t])
+
+        for grupo in grupos:
+            linha = sorted(grupo, key=lambda e: e.get("x", 0))
+            sequencia = []
+            ultimo_x1 = None
+            for t in linha:
+                x = t.get("x", 0)
+                x1 = t.get("x1", x)
+                if (sequencia and ultimo_x1 is not None
+                        and x - ultimo_x1 > 420):
+                    registrar({
+                        "texto": " ".join(str(e.get("texto") or "")
+                                           for e in sequencia),
+                        "pagina": rotulo.get("pagina"),
+                        "x": sequencia[0].get("x"),
+                        "y": sum(e.get("y", 0) for e in sequencia)
+                        / len(sequencia),
+                    }, "rotulo-blocos", extra=str(rotulo.get("texto")))
+                    sequencia = []
+                sequencia.append(t)
+                ultimo_x1 = x1
+            if sequencia:
+                registrar({
+                    "texto": " ".join(str(e.get("texto") or "")
+                                       for e in sequencia),
+                    "pagina": rotulo.get("pagina"),
+                    "x": sequencia[0].get("x"),
+                    "y": sum(e.get("y", 0) for e in sequencia)
+                    / len(sequencia),
+                }, "rotulo-blocos", extra=str(rotulo.get("texto")))
+
     ordenados = sorted(itens, key=lambda t: (t.get("pagina", 1),
                                              t.get("y", 0), t.get("x", 0)))
     rotulos = [t for t in ordenados if _eh_rotulo_chave(t.get("texto", ""))]
     for rot in rotulos:
         registrar(rot, "rotulo")
+        registrar_blocos_vizinhos(rot)
         for t in ordenados:
             if t.get("pagina") != rot.get("pagina"):
                 continue
@@ -202,7 +282,8 @@ def faixas_candidatas(itens) -> list:
     for t in ordenados:  # plano B: qualquer faixa longa do documento
         registrar(t, "token")
 
-    ordem = {"rotulo": 0, "rotulo-vizinho": 1, "rotulo-abaixo": 2, "token": 3}
+    ordem = {"rotulo": 0, "rotulo-blocos": 1, "rotulo-vizinho": 2,
+             "rotulo-abaixo": 3, "token": 4}
     faixas.sort(key=lambda f: ordem.get(f["origem"], 9))
     return faixas
 
@@ -230,7 +311,7 @@ def montar_contexto(cnpjs=None, numero=None, serie=None, data_emissao=None,
         if d:
             serie_int = int(d)
     aamm = None
-    m = re.match(r"(\d{2})/(\d{2})/(\d{4})", str(data_emissao or ""))
+    m = re.match(r"(\d{2})[/.](\d{2})[/.](\d{4})", str(data_emissao or ""))
     if m:
         aamm = f"{m.group(3)[2:]}{m.group(2)}"
     return {"cnpjs": lista, "numero": numero, "numero_int": numero_int,
@@ -468,7 +549,7 @@ def peso_estimado_kg(produtos) -> float | None:
     achou = False
     for p in produtos or []:
         und = str((p or {}).get("unidade") or "").strip().upper()
-        if und not in ("TON", "TONS", "T", "TN"):
+        if und not in ("TON", "TONS", "T", "TN", "TO"):
             continue
         q = _num((p or {}).get("quantidade"))
         if q is None:

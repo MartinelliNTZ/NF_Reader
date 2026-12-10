@@ -136,6 +136,29 @@ class TestCamposBasicos(unittest.TestCase):
         self.assertEqual(pegar_valor(itens, ["datadeemissao"], REG_DATA),
                          "15/07/2022")
 
+    def test_layout_fragmentado_recupera_numero_data_total_e_pesos(self):
+        from core.extrair_notas import (campos_basicos, extrair_numero_nota,
+                                        extrair_pesos)
+        itens = [
+            item("N\ufffd. 000.033.744", 1222, 555),
+            item("DATA DA EMISSAO", 2185, 878),
+            item("17.10.2020", 2262, 924),
+            item("V.TOTAL DA NOTA", 2307, 1398),
+            item("38.786,60", 2368, 1446),
+            item("PESO BRUTO", 1594, 1693),
+            item("PESO LIQUIDO", 2088, 1693),
+            item("38.076,000", 1897, 1740),
+            item("38.000,000", 2358, 1740),
+        ]
+        numero, _ = extrair_numero_nota(itens)
+        basicos = campos_basicos(itens)
+        pesos = extrair_pesos(itens)
+        self.assertEqual(numero, "000033744")
+        self.assertEqual(basicos["data_emissao"]["valor"], "17/10/2020")
+        self.assertEqual(basicos["valor_da_nota"]["valor"], "38.786,60")
+        self.assertEqual(pesos, {"peso_bruto": "38.076,000",
+                                 "peso_liquido": "38.000,000"})
+
 
 class TestDeduplicacao(unittest.TestCase):
     """Execucoes sucessivas nao podem criar versoes duplicadas da mesma nota."""

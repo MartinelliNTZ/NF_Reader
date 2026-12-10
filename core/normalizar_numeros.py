@@ -366,6 +366,38 @@ def _limpiar_codigos(prod, archivo, chave, idx, regs):
                                   "resto separado del CFOP"))
 
 
+def _ajustar_quantidade_tonelada_por_peso(prod, info, archivo, chave, idx):
+    """Desfaz a ambiguidade ``48,946`` quando a unidade é tonelada.
+
+    A regra geral de um numero com tres casas trata ``48,946`` como 48.946
+    mil unidades. Em DANFE de fertilizante, porem, a coluna ``TO`` e tonelada
+    e o mesmo OCR pode significar 48,946 t. Quando a quantidade crua coincide
+    com o peso liquido em kg, a relacao documental confirma a leitura correta:
+    divide-se a quantidade por 1000 para que a conversao t -> kg reproduza o
+    peso da nota. Sem essa testemunha o valor nao e alterado.
+    """
+    unidade = str(prod.get("unidade") or "").strip().upper()
+    if unidade not in {"TON", "TONS", "TN", "TO", "T"}:
+        return None
+    quantidade = prod.get("quantidade")
+    peso_liquido = info.get("peso_liquido")
+    if not isinstance(quantidade, (int, float)) or not isinstance(
+            peso_liquido, (int, float)):
+        return None
+    if quantidade <= 1000 or peso_liquido <= 0:
+        return None
+    tolerancia = max(2.0, 0.01 * abs(peso_liquido))
+    if abs(quantidade - peso_liquido) > tolerancia:
+        return None
+    nova = quantidade / 1000.0
+    prod["quantidade"] = nova
+    return _registro(
+        archivo, chave, f"producto {idx}", "quantidade", quantidade, nova,
+        STATUS_RECUPERADO,
+        "quantidade em kg reinterpretada como toneladas pela unidade e pelo "
+        "peso liquido da nota")
+
+
 def normalizar_campos_numericos(info, archivo=None, chave=None):
     """Normaliza in-place los campos numericos de 'info' (nota + produtos).
 
@@ -400,6 +432,10 @@ def normalizar_campos_numericos(info, archivo=None, chave=None):
             registros.extend(_recuperar_campos(prod, archivo, chave, i + 1,
                                                crudo_unit, crudo_desc))
             _limpiar_codigos(prod, archivo, chave, i + 1, registros)
+            ajuste = _ajustar_quantidade_tonelada_por_peso(
+                prod, info, archivo, chave, i + 1)
+            if ajuste:
+                registros.append(ajuste)
     return registros
 # ---------------------------------------------------------------------------
 # Reporte de normalizacion

@@ -100,7 +100,7 @@ def compacta(texto):
     return "".join(c for c in normaliza(texto) if c.isalnum())
 
 
-REG_DATA = r"\d{2}/\d{2}/\d{4}"
+REG_DATA = r"\d{2}[./]\d{2}[./]\d{4}"
 REG_CNPJ = r"\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}"
 REG_CPF = r"\d{3}\.\d{3}\.\d{3}-\d{2}"
 # valor monetario: estrutura estrita (milhar com '.', decimal com ',')...
@@ -245,8 +245,14 @@ def _token_valor(itens, rotulo, padrao, margem=45, abre_lado=False,
             continue
         dx = e["x"] - x0
         dy = abs(e["y"] - y0)
-        if dy <= margem + 25 and abs(dx) <= 60:
-            cand.append((dy + 1000, dx, e))     # mesma coluna, linha de baixo
+        dy_assinado = e["y"] - y0
+        if (-5 <= dy_assinado <= margem + 25) and abs(dx) <= 70:
+            # Valores empilhados ficam abaixo do rotulo. A tolerancia negativa
+            # pequena cobre variacoes da caixa, mas evita capturar o campo de
+            # identificacao da linha imediatamente acima.
+            penalidade_acima = 8000 if dy_assinado < 0 else 0
+            cand.append((abs(dy_assinado) + penalidade_acima,
+                         abs(dx), e))
         elif dy <= margem:
             if lado == "ambos":
                 ok = -300 <= dx <= 900
@@ -256,8 +262,7 @@ def _token_valor(itens, rotulo, padrao, margem=45, abre_lado=False,
                 ok = (0 if abre_lado else 10) <= dx <= 900
             if ok:
                 cand.append((dy, dx, e))
-    cand.sort(key=lambda t: (abs(t[2]["x"] - x0) + 20 * abs(t[2]["y"] - y0),
-                             abs(t[2]["x"] - x0)))
+    cand.sort(key=lambda t: (t[0] + 0.35 * t[1], t[1]))
     for _dy, _dx, e in cand:
         if e is rotulo:
             continue
@@ -376,6 +381,69 @@ def pegar_valor_peso(itens, rotulos, padrao, margem=60, y_min=None,
     abaixo_ou_mesma = [e for e in itens if e["y"] >= rot["y"] - 4.0]
     return valor_ao_lado(abaixo_ou_mesma, rot, padrao, margem, y_min=y_min,
                          y_max=y_max, pagina=pagina, lado="ambos")
+
+
+def _extrair_pesos_em_linha(itens, rotulos_bruto, rotulos_liquido,
+                            y_min=None, y_max=None, pagina=None):
+    """Associa os pesos pela ordem X da linha de valores.
+
+    Em alguns DANFEs o valor fica muito deslocado à direita do titulo. A
+    proximidade independente então escolhe a primeira coluna para bruto e
+    líquido; a associação conjunta conserva a separação das duas colunas.
+    """
+    bruto = achar_rotulo(itens, rotulos_bruto, y_min or 0, y_max or 1e18,
+                         pagina)
+    liquido = achar_rotulo(itens, rotulos_liquido, y_min or 0, y_max or 1e18,
+                           pagina)
+    if not bruto or not liquido or bruto.get("pagina") != liquido.get("pagina"):
+        return None
+    pagina_ref = bruto.get("pagina")
+    y_rot = min(bruto.get("y", 0), liquido.get("y", 0))
+    y_lim = max(bruto.get("y", 0), liquido.get("y", 0)) + 150
+    x_min = min(bruto.get("x", 0), liquido.get("x", 0)) - 260
+    x_max = max(bruto.get("x", 0), liquido.get("x", 0)) + 560
+    candidatos = []
+    for e in itens:
+        if e is bruto or e is liquido or e.get("pagina") != pagina_ref:
+            continue
+        if y_min is not None and e.get("y", 0) < y_min:
+            continue
+        if y_max is not None and e.get("y", 0) > y_max:
+            continue
+        if not (y_rot + 2 <= e.get("y", 0) <= y_lim):
+            continue
+        if not (x_min <= e.get("x", 0) <= x_max):
+            continue
+        texto = str(e.get("texto") or "").strip()
+        if not re.fullmatch(r"\d[\d.,]*", texto):
+            continue
+        if re.search(REG_PESO, texto) is None:
+            continue
+        candidatos.append(e)
+    if not candidatos:
+        return None
+
+    linhas = []
+    for e in sorted(candidatos, key=lambda t: (t.get("y", 0),
+                                               t.get("x", 0))):
+        if linhas and abs(e.get("y", 0) - linhas[-1][0]) <= 16:
+            linhas[-1][1].append(e)
+        else:
+            linhas.append([e.get("y", 0), [e]])
+    for _y, linha in linhas:
+        linha = sorted(linha, key=lambda t: t.get("x", 0))
+        if len(linha) < 2:
+            continue
+        valores = []
+        for e in linha[:2]:
+            m = re.search(REG_PESO, e.get("texto", ""))
+            valores.append(m.group(1) if m and m.lastindex else
+                           (m.group(0) if m else None))
+        if valores[0] and valores[1]:
+            log.info("pesos por linha: bruto=%r liquido=%r",
+                     valores[0], valores[1])
+            return {"peso_bruto": valores[0], "peso_liquido": valores[1]}
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -534,21 +602,45 @@ def extrair_numero_nota(itens):
     valor adjacente ao rotulo 'N°' (ou 'N° 8643' no mesmo token). O confronto
     com o numero embutido na chave de acesso e feito na Etapa F.
     """
-    for e in sorted(itens, key=lambda t: (t["pagina"], t["y"], t["x"])):
-        txt = str(e.get("texto") or "").strip()
-        m = re.fullmatch(r"[Nn][°ºoO0]?\.?\s*(\d{3,12})", txt)
+    def numero_no_texto(texto):
+        txt = str(texto or "").strip()
+        # O OCR pode trocar o simbolo N° por � e manter a numeracao com
+        # separadores: ``N�. 000.033.744``.
+        m = re.fullmatch(
+            r"[Nn](?:[°ºoO0�]|[^0-9A-Za-z]{1,5})?[\s.]*"
+            r"([0-9][0-9.\s-]{2,15})", txt)
         if m:
-            return m.group(1), {"pagina": e["pagina"], "y": round(e["y"], 1),
-                                "x": round(e["x"], 1),
-                                "metodo": "rotulo 'N. da NF' no mesmo token"}
-    for e in sorted(itens, key=lambda t: (t["pagina"], t["y"], t["x"])):
+            digitos = re.sub(r"\D", "", m.group(1))
+            if 3 <= len(digitos) <= 12:
+                return digitos
+        if re.fullmatch(r"[0-9][0-9.\s-]{2,15}", txt):
+            digitos = re.sub(r"\D", "", txt)
+            if 3 <= len(digitos) <= 12:
+                return digitos
+        return None
+
+    ordenados = sorted(itens, key=lambda t: (t["pagina"], t["y"], t["x"]))
+    for e in ordenados:
+        numero = numero_no_texto(e.get("texto"))
+        if numero and str(e.get("texto", "")).lstrip().lower().startswith("n"):
+            return numero, {"pagina": e["pagina"], "y": round(e["y"], 1),
+                            "x": round(e["x"], 1),
+                            "metodo": "rotulo 'N. da NF' no mesmo token"}
+    for e in ordenados:
         txt = str(e.get("texto") or "").strip()
-        if re.fullmatch(r"[Nn][°ºoO0]?\.?", txt) and len(txt) <= 3:
-            v = valor_ao_lado(itens, e, r"(\d{3,12})", y_max=e["y"] + 60)
-            if v:
-                return v, {"pagina": e["pagina"], "y": round(e["y"], 1),
-                           "x": round(e["x"], 1),
-                           "metodo": "rotulo 'N. da NF' (valor ao lado)"}
+        if re.fullmatch(r"[Nn](?:[°ºoO0�]|[^0-9A-Za-z]{1,5})?", txt):
+            for candidato in ordenados:
+                if candidato is e or candidato.get("pagina") != e.get("pagina"):
+                    continue
+                if not (e["y"] - 5 <= candidato["y"] <= e["y"] + 100):
+                    continue
+                if candidato["x"] < e["x"] - 20:
+                    continue
+                v = numero_no_texto(candidato.get("texto"))
+                if v:
+                    return v, {"pagina": e["pagina"], "y": round(e["y"], 1),
+                               "x": round(e["x"], 1),
+                               "metodo": "rotulo 'N. da NF' (valor ao lado)"}
     return None, None
 
 
@@ -584,15 +676,15 @@ def extrair_emitente(itens, secoes=None):
         emitente["cnpj_cpf_formatado"] = primeiro_cnpj
     cand = [e for e in itens
             if e["y"] < 800 and e["x"] < 1100
-            and re.fullmatch(r"[A-Za-zÀ-ú0-9.\- ]+", e["texto"])
-            and re.search(r"S\.?\s*A\.?$|L\.?\s*T\.?\s*D\.?\s*A\b|S\.R\.L",
+            and re.fullmatch(r"[A-Za-zÀ-ú0-9./&\- ]+", e["texto"])
+            and re.search(r"S\.?\s*/?\s*A\.?$|L\.?\s*T\.?\s*D\.?\s*A\b|S\.R\.L",
                           e["texto"], re.I)
             and not re.search(r"\d", e["texto"])]
     if cand:
         cand.sort(key=lambda e: e["y"], reverse=True)
         linha = _linha_de(cand[0], itens)
         if (not re.search(r"\d", linha)
-                and re.search(r"S\.?\s*A\.?$|L\.?\s*T\.?\s*D\.?\s*A\b|S\.R\.L",
+                and re.search(r"S\.?\s*/?\s*A\.?$|L\.?\s*T\.?\s*D\.?\s*A\b|S\.R\.L",
                               linha, re.I)):
             emitente["razao_social"] = linha.strip(" .-–—,/")
         else:
@@ -733,6 +825,12 @@ def extrair_pesos(itens, secoes=None):
     janelas.extend(((1200, 1640), (1640, 1900), (None, None)))
 
     pesos = {}
+    for y0, y1 in janelas:
+        conjuntos = _extrair_pesos_em_linha(
+            itens, ROTULOS_PESO_BRUTO, ROTULOS_PESO_LIQUIDO,
+            y_min=y0, y_max=y1)
+        if conjuntos:
+            return conjuntos
     for campo, rotulos in (("peso_bruto", ROTULOS_PESO_BRUTO),
                            ("peso_liquido", ROTULOS_PESO_LIQUIDO)):
         valor = None
@@ -796,23 +894,32 @@ def campos_basicos(itens):
         campos[nome] = {"valor": valor,
                         "evidencia": {"metodo": metodo} if metodo else None}
 
-    valor_nota = pegar_valor(itens, ["valordanota", "valordalanota",
-                                     "valortotaldanota"], REG_VALOR)
+    rotulos_valor_nota = ["valordanota", "valordalanota", "valortotaldanota",
+                          "vtotaldanota", "valortotaldanf", "valortotaldanota"]
+    rotulos_valor_produtos = ["valortotaldosprodutos", "vtotalprodutos",
+                              "valortotalprodutos"]
+    valor_nota = pegar_valor(itens, rotulos_valor_nota, REG_VALOR, margem=80)
     metodo = "rotulo 'VALOR TOTAL DA NOTA'"
     if not valor_nota:
-        valor_nota = pegar_valor(itens, ["valordanota", "valordalanota",
-                                         "valortotaldanota"], REG_VALOR_TOL)
+        valor_nota = pegar_valor(itens, rotulos_valor_nota, REG_VALOR_TOL,
+                                 margem=80)
         metodo = "rotulo 'VALOR TOTAL DA NOTA' (virgula lida como ponto)"
     registrar("valor_da_nota", valor_nota, metodo if valor_nota else "nao lido")
     registrar("valor_total_dos_produtos",
-              pegar_valor(itens, ["valortotaldosprodutos"], REG_VALOR_TOL),
+              pegar_valor(itens, rotulos_valor_produtos, REG_VALOR_TOL,
+                          margem=80),
               "rotulo 'VALOR TOTAL DOS PRODUTOS'")
+    data_emissao = pegar_valor(
+        itens, ["datadeemissao", "datadeemisao", "datadaemissao",
+                "datadaemisao"], REG_DATA, margem=80)
+    if data_emissao:
+        data_emissao = re.sub(r"[.]", "/", data_emissao)
     registrar("data_emissao",
-              pegar_valor(itens, ["datadeemissao", "datadeemisao"], REG_DATA),
+              data_emissao,
               "rotulo 'DATA DE EMISSAO'")
     registrar("data_entrada_saida",
               pegar_valor(itens, ["datadeentradasaid", "datadeentradasaida",
-                                  "datadeentrada"], REG_DATA),
+                                  "datadeentrada"], REG_DATA, margem=80),
               "rotulo 'DATA DE ENTRADA/SAIDA'")
     registrar("hora_entrada_saida",
               pegar_valor(itens, ["horadeentrada/said", "horadeentrada"],
@@ -917,6 +1024,10 @@ def extrair_infos(itens, arquivo_rel, dpi=DPI_REFERENCIA):
     if dec:
         info["chave_uf"] = dec["uf"]
         info["chave_cnpj_emitente"] = dec["cnpj"]
+        if not info["emitente"].get("uf") and dec.get("uf"):
+            # A UF da chave e evidencia fiscal confiavel do emitente quando o
+            # endereco foi fragmentado pelo OCR e nao trouxe o padrao UF-CEP.
+            info["emitente"]["uf"] = dec["uf"]
     # numero/serie: se o rotulo falhou, a chave confirmada manda
     if dec and info["chave_valida"]:
         if not info["numero_nota"]:
