@@ -1,0 +1,12 @@
+NFReader - Changelog
+
+Versao 0.1.0.0 - 10/12/2026 08:55:49 (America/Sao_Paulo)
+- Centralizadas a versao do software, o caminho de preferencias e os valores
+  padrao em core/Config.py.
+- Criado o arquivo preferences.json, salvo automaticamente com a ultima pasta,
+  checkboxes, DPI, limites do OCR, confianca e campos selecionados do CSV.
+- Adicionada a opcao "Processar somente arquivos novos/faltantes".
+- O modo incremental compara caminho relativo e hash, pula arquivos ja
+  processados e preserva os acumuladores existentes, incluindo o JSON de XML.
+- O resumo da interface passou a mostrar documentos encontrados, processados e
+  ignorados.

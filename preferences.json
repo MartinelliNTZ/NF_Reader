@@ -1,0 +1,27 @@
+{
+  "versao_software": "0.1.0.0",
+  "pasta": "C:/Users/MatheusMartinelli/OneDrive - Agrorobotica Fotonica Em Certificacoes Agroambientais/VERRA_Farmer/OS_039_Bunge/03_ENVIO_DE_DOCUMENTOS",
+  "usar_ocr": true,
+  "apenas_adicionar": true,
+  "processar_somente_faltantes": true,
+  "incluir_texto_ocr_csv": false,
+  "processar_xml": true,
+  "gerar_texto_ocr_json": true,
+  "incluir_texto_ocr_json": false,
+  "forcar_ocr": false,
+  "dpi": 600,
+  "ocr_max_side_len": 4000,
+  "ocr_text_score": 0.5,
+  "campos_csv": [
+    "chave_de_acesso",
+    "arquivo",
+    "data_emissao",
+    "peso_bruto",
+    "peso_liquido",
+    "volume_litros",
+    "produto_item",
+    "produto_codigo",
+    "produto_descricao"
+  ],
+  "atualizado_em": "2026-12-10T08:58:23"
+}

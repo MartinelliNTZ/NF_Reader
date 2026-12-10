@@ -53,13 +53,13 @@ from PySide6.QtWidgets import (
 )
 
 try:  # executado como pacote: core.ui_main
+    from .Config import PREFERENCIAS_PADRAO
     from .generar_csv import (
-        CAMPOS_PREDEFINIDOS,
         listar_colunas,
     )
 except ImportError:  # executado diretamente: python core/ui_main.py
+    from Config import PREFERENCIAS_PADRAO
     from generar_csv import (
-        CAMPOS_PREDEFINIDOS,
         listar_colunas,
     )
 
@@ -171,6 +171,7 @@ class JanelaPrincipal(QMainWindow):
 
     processamento_solicitado = Signal()
     pasta_alterada = Signal(str)
+    configuracao_alterada = Signal(dict)
 
     abrir_pasta_solicitado = Signal()
     abrir_json_solicitado = Signal()
@@ -181,6 +182,7 @@ class JanelaPrincipal(QMainWindow):
     def __init__(
         self,
         diretorio_inicial: str | Path,
+        configuracao_inicial: dict | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -196,6 +198,8 @@ class JanelaPrincipal(QMainWindow):
         self._criar_interface(
             str(diretorio_inicial)
         )
+        self.aplicar_configuracao(configuracao_inicial or {})
+        self._conectar_sinais_preferencias()
         self._aplicar_estilo()
 
     # =========================================================================
@@ -309,7 +313,7 @@ class JanelaPrincipal(QMainWindow):
         layout_opcoes.addWidget(titulo_opcoes)
 
         self.checkbox_ocr = QCheckBox("Usar OCR (RapidOCR)")
-        self.checkbox_ocr.setChecked(True)
+        self.checkbox_ocr.setChecked(PREFERENCIAS_PADRAO["usar_ocr"])
         self.checkbox_ocr.setToolTip(
             "Necessário para PDFs digitalizados ou sem texto incorporado."
         )
@@ -317,22 +321,37 @@ class JanelaPrincipal(QMainWindow):
         self.checkbox_apenas_adicionar = QCheckBox(
             "Adicionar apenas campos ausentes"
         )
-        self.checkbox_apenas_adicionar.setChecked(True)
+        self.checkbox_apenas_adicionar.setChecked(
+            PREFERENCIAS_PADRAO["apenas_adicionar"]
+        )
         self.checkbox_apenas_adicionar.setToolTip(
             "Preserva valores já existentes no JSON."
+        )
+
+        self.checkbox_somente_faltantes = QCheckBox(
+            "Processar somente arquivos novos/faltantes"
+        )
+        self.checkbox_somente_faltantes.setChecked(
+            PREFERENCIAS_PADRAO["processar_somente_faltantes"]
+        )
+        self.checkbox_somente_faltantes.setToolTip(
+            "Pula PDFs/XMLs que já possuem registro no JSON consolidado. "
+            "Arquivos novos ou alterados continuam sendo processados."
         )
 
         self.checkbox_texto_ocr_csv = QCheckBox(
             "Incluir 'texto_ocr' no CSV"
         )
-        self.checkbox_texto_ocr_csv.setChecked(False)
+        self.checkbox_texto_ocr_csv.setChecked(
+            PREFERENCIAS_PADRAO["incluir_texto_ocr_csv"]
+        )
         self.checkbox_texto_ocr_csv.setToolTip(
             "Inclui o texto completo extraído no CSV (usa o JSON externo do "
             "OCR quando o texto não estiver no JSON principal)."
         )
 
         self.checkbox_xml = QCheckBox("Processar XML de NF-e")
-        self.checkbox_xml.setChecked(True)
+        self.checkbox_xml.setChecked(PREFERENCIAS_PADRAO["processar_xml"])
         self.checkbox_xml.setToolTip(
             "Lê os arquivos .xml da pasta e grava notas_fiscais_xml.json "
             "(somente dados de XML)."
@@ -341,7 +360,9 @@ class JanelaPrincipal(QMainWindow):
         self.checkbox_texto_ocr_json = QCheckBox(
             "Gerar JSON externo do texto OCR"
         )
-        self.checkbox_texto_ocr_json.setChecked(True)
+        self.checkbox_texto_ocr_json.setChecked(
+            PREFERENCIAS_PADRAO["gerar_texto_ocr_json"]
+        )
         self.checkbox_texto_ocr_json.setToolTip(
             "Grava ocr_textos.json com o texto, os itens (bbox/confiança) e a "
             "qualidade da leitura de CADA arquivo."
@@ -350,7 +371,9 @@ class JanelaPrincipal(QMainWindow):
         self.checkbox_texto_ocr_json_principal = QCheckBox(
             "Salvar 'texto_ocr' também no JSON principal"
         )
-        self.checkbox_texto_ocr_json_principal.setChecked(False)
+        self.checkbox_texto_ocr_json_principal.setChecked(
+            PREFERENCIAS_PADRAO["incluir_texto_ocr_json"]
+        )
         self.checkbox_texto_ocr_json_principal.setToolTip(
             "Mantém o texto completo dentro de notas_fiscais.json (duplica o "
             "conteúdo do JSON externo)."
@@ -359,7 +382,9 @@ class JanelaPrincipal(QMainWindow):
         self.checkbox_forcar_ocr = QCheckBox(
             "Forçar OCR mesmo com texto nativo"
         )
-        self.checkbox_forcar_ocr.setChecked(False)
+        self.checkbox_forcar_ocr.setChecked(
+            PREFERENCIAS_PADRAO["forcar_ocr"]
+        )
         self.checkbox_forcar_ocr.setToolTip(
             "Ignora o texto embutido no PDF e refaz a leitura por OCR "
             "(mais lento; útil para conferir documentos)."
@@ -367,6 +392,7 @@ class JanelaPrincipal(QMainWindow):
 
         layout_opcoes.addWidget(self.checkbox_ocr)
         layout_opcoes.addWidget(self.checkbox_apenas_adicionar)
+        layout_opcoes.addWidget(self.checkbox_somente_faltantes)
         layout_opcoes.addWidget(self.checkbox_texto_ocr_csv)
         layout_opcoes.addWidget(self.checkbox_xml)
         layout_opcoes.addWidget(self.checkbox_texto_ocr_json)
@@ -377,7 +403,7 @@ class JanelaPrincipal(QMainWindow):
         self.campo_dpi = QSpinBox()
         self.campo_dpi.setRange(150, 900)
         self.campo_dpi.setSingleStep(50)
-        self.campo_dpi.setValue(300)
+        self.campo_dpi.setValue(PREFERENCIAS_PADRAO["dpi"])
         self.campo_dpi.setToolTip(
             "Resolução do PDF renderizado antes do OCR. Acima de 400 o ganho "
             "depende do limite de resolução abaixo."
@@ -388,7 +414,9 @@ class JanelaPrincipal(QMainWindow):
         self.campo_max_side = QSpinBox()
         self.campo_max_side.setRange(1000, 8000)
         self.campo_max_side.setSingleStep(250)
-        self.campo_max_side.setValue(4000)
+        self.campo_max_side.setValue(
+            PREFERENCIAS_PADRAO["ocr_max_side_len"]
+        )
         self.campo_max_side.setToolTip(
             "Maior lado da imagem enviada ao RapidOCR. O padrão interno dele "
             "é 2000 px (reduzia um A4 a 300 dpi); 4000 preserva a página "
@@ -401,7 +429,9 @@ class JanelaPrincipal(QMainWindow):
         self.campo_text_score.setRange(0.05, 0.99)
         self.campo_text_score.setSingleStep(0.05)
         self.campo_text_score.setDecimals(2)
-        self.campo_text_score.setValue(0.50)
+        self.campo_text_score.setValue(
+            PREFERENCIAS_PADRAO["ocr_text_score"]
+        )
         self.campo_text_score.setToolTip(
             "Confiança mínima para aceitar um texto reconhecido. Valores "
             "baixos recuperam mais texto (com mais ruído); altos descartam "
@@ -452,7 +482,9 @@ class JanelaPrincipal(QMainWindow):
 
         for indice, campo in enumerate(listar_colunas()):
             caixa = QCheckBox(campo)
-            caixa.setChecked(campo in CAMPOS_PREDEFINIDOS)
+            caixa.setChecked(
+                campo in PREFERENCIAS_PADRAO["campos_csv"]
+            )
             caixa.setToolTip(
                 "Coluna do CSV: " + campo
             )
@@ -734,6 +766,35 @@ class JanelaPrincipal(QMainWindow):
     # Interação do usuário
     # =========================================================================
 
+    def _conectar_sinais_preferencias(self) -> None:
+        """Emite a configuracao sempre que uma opcao persistivel muda."""
+        widgets = [
+            self.checkbox_ocr,
+            self.checkbox_apenas_adicionar,
+            self.checkbox_somente_faltantes,
+            self.checkbox_texto_ocr_csv,
+            self.checkbox_xml,
+            self.checkbox_texto_ocr_json,
+            self.checkbox_texto_ocr_json_principal,
+            self.checkbox_forcar_ocr,
+            self.campo_dpi,
+            self.campo_max_side,
+            self.campo_text_score,
+        ]
+
+        for widget in widgets:
+            sinal = getattr(widget, "toggled", None)
+            if sinal is None:
+                sinal = getattr(widget, "valueChanged")
+            sinal.connect(self._emitir_configuracao_alterada)
+
+        for caixa in self.checkboxes_campos.values():
+            caixa.toggled.connect(self._emitir_configuracao_alterada)
+
+    @Slot()
+    def _emitir_configuracao_alterada(self) -> None:
+        self.configuracao_alterada.emit(self.obter_configuracao())
+
     @Slot()
     def _selecionar_pasta(self) -> None:
         pasta_atual = self.campo_pasta.text().strip()
@@ -748,10 +809,12 @@ class JanelaPrincipal(QMainWindow):
             return
 
         self.campo_pasta.setText(pasta)
+        self._emitir_configuracao_alterada()
         self.pasta_alterada.emit(pasta)
 
     @Slot()
     def _emitir_pasta_alterada(self) -> None:
+        self._emitir_configuracao_alterada()
         self.pasta_alterada.emit(
             self.campo_pasta.text().strip()
         )
@@ -789,6 +852,9 @@ class JanelaPrincipal(QMainWindow):
             "apenas_adicionar": (
                 self.checkbox_apenas_adicionar.isChecked()
             ),
+            "processar_somente_faltantes": (
+                self.checkbox_somente_faltantes.isChecked()
+            ),
             "incluir_texto_ocr_csv": (
                 self.checkbox_texto_ocr_csv.isChecked()
             ),
@@ -805,6 +871,44 @@ class JanelaPrincipal(QMainWindow):
             "ocr_text_score": self.campo_text_score.value(),
             "campos_csv": self.campos_csv_selecionados(),
         }
+
+    def aplicar_configuracao(self, configuracao: dict) -> None:
+        """Aplica valores persistidos sem executar regra de negocio."""
+        if not isinstance(configuracao, dict):
+            return
+
+        pasta = str(configuracao.get("pasta") or "").strip()
+        if pasta:
+            self.campo_pasta.setText(pasta)
+
+        valores_booleanos = {
+            "usar_ocr": self.checkbox_ocr,
+            "apenas_adicionar": self.checkbox_apenas_adicionar,
+            "processar_somente_faltantes": self.checkbox_somente_faltantes,
+            "incluir_texto_ocr_csv": self.checkbox_texto_ocr_csv,
+            "processar_xml": self.checkbox_xml,
+            "gerar_texto_ocr_json": self.checkbox_texto_ocr_json,
+            "incluir_texto_ocr_json": self.checkbox_texto_ocr_json_principal,
+            "forcar_ocr": self.checkbox_forcar_ocr,
+        }
+        for chave, widget in valores_booleanos.items():
+            if chave in configuracao:
+                widget.setChecked(bool(configuracao[chave]))
+
+        valores_numericos = {
+            "dpi": self.campo_dpi,
+            "ocr_max_side_len": self.campo_max_side,
+            "ocr_text_score": self.campo_text_score,
+        }
+        for chave, widget in valores_numericos.items():
+            if chave in configuracao:
+                widget.setValue(configuracao[chave])
+
+        campos = configuracao.get("campos_csv")
+        if isinstance(campos, list):
+            selecionados = {str(campo) for campo in campos}
+            for nome, caixa in self.checkboxes_campos.items():
+                caixa.setChecked(nome in selecionados)
 
     # =========================================================================
     # Métodos usados pelo orquestrador para atualizar a view
@@ -851,6 +955,7 @@ class JanelaPrincipal(QMainWindow):
         self.campo_pasta.setEnabled(habilitado)
         self.checkbox_ocr.setEnabled(habilitado)
         self.checkbox_apenas_adicionar.setEnabled(habilitado)
+        self.checkbox_somente_faltantes.setEnabled(habilitado)
         self.checkbox_texto_ocr_csv.setEnabled(habilitado)
         self.checkbox_xml.setEnabled(habilitado)
         self.checkbox_texto_ocr_json.setEnabled(habilitado)

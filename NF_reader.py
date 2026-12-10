@@ -63,9 +63,17 @@ from core.ui_main import (
     aplicar_tema_global,
 )
 
+from core.Config import (
+    CAMINHO_PREFERENCIAS,
+    DIRETORIO_BASE as DIRETORIO_BASE_CONFIG,
+)
+
+from core.Preferencias import GerenciadorPreferencias
+
 from core.extrair_notas import (
     carregar_json,
     generar_reporte as gerar_relatorio,
+    hash_do_arquivo,
     ler_paginas_texto,
     obter_engine_ocr as obter_motor_ocr,
     processar_pdf,
@@ -100,6 +108,11 @@ from core.generar_csv import (
     construir_filas as construir_linhas,
     guardar_csv as salvar_csv,
 )
+
+
+# A raiz usada pelo orquestrador e a raiz central da configuracao devem ser a
+# mesma, evitando caminhos divergentes entre os modulos.
+DIRETORIO_BASE = DIRETORIO_BASE_CONFIG
 
 
 NOME_ARQUIVO_JSON = "notas_fiscais.json"
@@ -246,6 +259,74 @@ def formatar_tamanho_arquivo(
     return f"{tamanho / (1024 * 1024):.1f} MB"
 
 
+def _normalizar_referencia_arquivo(valor) -> str:
+    """Normaliza caminhos relativos armazenados nos artefatos."""
+    return str(valor or "").replace("\\", "/").lstrip("./").casefold()
+
+
+def _registros_de_arquivos(dados) -> list[dict]:
+    """Retorna os registros fiscais que podem identificar um arquivo."""
+    if not isinstance(dados, dict):
+        return []
+
+    return [registro for registro in dados.values()
+            if isinstance(registro, dict)]
+
+
+def _arquivo_ja_processado(
+    caminho: Path,
+    pasta_raiz: Path,
+    registros: list[dict],
+) -> bool:
+    """Confere caminho/hash antes de reprocessar um documento.
+
+    O caminho relativo evita repetir o mesmo documento na mesma pasta. O hash
+    permite detectar quando um arquivo foi substituido mantendo o mesmo nome.
+    """
+    try:
+        caminho_relativo = caminho.relative_to(pasta_raiz)
+    except ValueError:
+        caminho_relativo = caminho.name
+
+    referencia = _normalizar_referencia_arquivo(str(caminho_relativo))
+    hash_atual = None
+
+    try:
+        hash_atual = hash_do_arquivo(caminho)
+    except Exception:  # noqa: BLE001
+        hash_atual = None
+
+    for registro in registros:
+        referencia_existente = _normalizar_referencia_arquivo(
+            registro.get("caminho_relativo") or registro.get("arquivo")
+        )
+        hash_existente = str(registro.get("hash_arquivo") or "")
+
+        if hash_atual and hash_existente and hash_atual == hash_existente:
+            return True
+
+        if referencia_existente == referencia:
+            # Registros antigos podem nao conter hash. Nesse caso o caminho
+            # continua sendo a melhor identificacao disponivel.
+            return not hash_existente or not hash_atual or hash_existente == hash_atual
+
+    return False
+
+
+def _carregar_notas_xml_existentes(caminho: Path) -> tuple[dict, list[dict]]:
+    """Carrega notas/falhas do JSON exclusivo de XML, se existir."""
+    dados = carregar_json(caminho)
+    if not isinstance(dados, dict):
+        return {}, []
+
+    notas = dados.get("notas")
+    falhas = dados.get("falhas")
+    return (
+        dict(notas) if isinstance(notas, dict) else {},
+        list(falhas) if isinstance(falhas, list) else [],
+    )
+
+
 def abrir_caminho(
     caminho: Path,
 ) -> None:
@@ -299,6 +380,7 @@ def processar_pasta(
     forcar_ocr=False,
     ocr_max_side_len=MAX_SIDE_LEN_PADRAO,
     ocr_text_score=TEXT_SCORE_PADRAO,
+    processar_somente_faltantes=False,
     callback_progresso: CallbackProgresso = None,
     callback_status: CallbackStatus = None,
     callback_aviso: CallbackAviso = None,
@@ -345,13 +427,17 @@ def processar_pasta(
         if processar_xml else []
     )
 
+    quantidade_pdfs_encontrados = len(arquivos_pdf)
+    quantidade_xml_encontrados = len(arquivos_xml)
+
     rastreio_log.info("==== PIPELINE NF_reader | pasta=%s", pasta_raiz)
     rastreio_log.info(
         "pipeline | PDFs=%d XMLs=%d OCR=%s forcar_ocr=%s dpi=%d "
-        "max_side_len=%d text_score=%.2f incluir_ocr_csv=%s apenas_adicionar=%s",
+        "max_side_len=%d text_score=%.2f incluir_ocr_csv=%s "
+        "apenas_adicionar=%s somente_faltantes=%s",
         len(arquivos_pdf), len(arquivos_xml), usar_ocr, forcar_ocr, dpi,
         ocr_max_side_len, ocr_text_score, incluir_texto_ocr_csv,
-        apenas_adicionar)
+        apenas_adicionar, processar_somente_faltantes)
     rastreio_log.info("pipeline | filtro de campos (%s): %s",
                       "todos" if campos_csv is None else len(campos_csv),
                       "todos" if campos_csv is None else list(campos_csv))
@@ -381,6 +467,36 @@ def processar_pasta(
     quantidade_antes = len(dados)
     rastreio_log.info("pipeline | JSON existente: %s (chaves=%d)",
                       caminho_json, quantidade_antes)
+
+    registros_existentes = _registros_de_arquivos(dados)
+    pdfs_ignorados = 0
+    xmls_ignorados = 0
+
+    if processar_somente_faltantes:
+        arquivos_pdf_novos = [
+            caminho for caminho in arquivos_pdf
+            if not _arquivo_ja_processado(
+                caminho, pasta_raiz, registros_existentes
+            )
+        ]
+        arquivos_xml_novos = [
+            caminho for caminho in arquivos_xml
+            if not _arquivo_ja_processado(
+                caminho, pasta_raiz, registros_existentes
+            )
+        ]
+
+        pdfs_ignorados = len(arquivos_pdf) - len(arquivos_pdf_novos)
+        xmls_ignorados = len(arquivos_xml) - len(arquivos_xml_novos)
+        arquivos_pdf = arquivos_pdf_novos
+        arquivos_xml = arquivos_xml_novos
+
+        rastreio_log.info(
+            "pipeline | somente faltantes: PDFs novos=%d ignorados=%d; "
+            "XMLs novos=%d ignorados=%d",
+            len(arquivos_pdf), pdfs_ignorados,
+            len(arquivos_xml), xmls_ignorados,
+        )
 
     # -------------------------------------------------------------------------
     # Texto do OCR (arquivo externo, acumulativo)
@@ -438,12 +554,8 @@ def processar_pasta(
             if callback_aviso:
                 callback_aviso(mensagem)
 
-    quantidade_total_pdfs = len(
-        arquivos_pdf
-    )
-    quantidade_total_xml = len(
-        arquivos_xml
-    )
+    quantidade_total_pdfs = len(arquivos_pdf)
+    quantidade_total_xml = len(arquivos_xml)
     quantidade_total_documentos = (
         quantidade_total_pdfs + quantidade_total_xml
     )
@@ -644,8 +756,9 @@ def processar_pasta(
     # falhas de PDF (as falhas totais passam a incluir tambem os XMLs)
     falhas_pdf = contadores["falhas"]
 
-    notas_xml: dict = {}
-    falhas_xml: list = []
+    notas_xml, falhas_xml = _carregar_notas_xml_existentes(
+        caminho_xml_json
+    )
     xml_processados = 0
 
     for indice, caminho_xml in enumerate(arquivos_xml, start=1):
@@ -857,10 +970,12 @@ def processar_pasta(
         ),
         "caminho_xml_json": str(caminho_xml_json),
         "caminho_texto_ocr": str(caminho_texto_ocr),
-        "quantidade_pdfs": (
-            quantidade_total_pdfs
-        ),
-        "quantidade_xml": quantidade_total_xml,
+        "quantidade_pdfs": quantidade_pdfs_encontrados,
+        "pdfs_processados": quantidade_total_pdfs,
+        "pdfs_ignorados": pdfs_ignorados,
+        "quantidade_xml": quantidade_xml_encontrados,
+        "xmls_processados": quantidade_total_xml,
+        "xmls_ignorados": xmls_ignorados,
         "xml_processados": xml_processados,
         "xml_falhas": len(falhas_xml),
         "falhas_pdf": falhas_pdf,
@@ -936,6 +1051,12 @@ class TrabalhadorProcessamento(QObject):
                     self.configuracao[
                         "apenas_adicionar"
                     ]
+                ),
+                processar_somente_faltantes=(
+                    self.configuracao.get(
+                        "processar_somente_faltantes",
+                        False,
+                    )
                 ),
                 campos_csv=(
                     self.configuracao.get(
@@ -1020,8 +1141,14 @@ class AplicacaoNotasFiscais(QObject):
     def __init__(self):
         super().__init__()
 
+        self.gerenciador_preferencias = GerenciadorPreferencias(
+            CAMINHO_PREFERENCIAS
+        )
+        preferencias = self.gerenciador_preferencias.carregar()
+
         self.janela = JanelaPrincipal(
-            DIRETORIO_BASE
+            preferencias.get("pasta") or DIRETORIO_BASE,
+            configuracao_inicial=preferencias,
         )
 
         self.thread_processamento: Optional[
@@ -1037,6 +1164,12 @@ class AplicacaoNotasFiscais(QObject):
         ] = None
 
         self._conectar_sinais()
+        self.janela.configuracao_alterada.connect(
+            self._salvar_preferencias
+        )
+        self._salvar_preferencias(
+            self.janela.obter_configuracao()
+        )
         self.atualizar_estado_pasta()
 
     # =========================================================================
@@ -1074,6 +1207,16 @@ class AplicacaoNotasFiscais(QObject):
 
     def mostrar(self) -> None:
         self.janela.show()
+
+    @Slot(dict)
+    def _salvar_preferencias(self, configuracao: dict) -> None:
+        """Persiste as opcoes atuais sem interromper a interface."""
+        try:
+            self.gerenciador_preferencias.salvar(configuracao)
+        except OSError as erro:
+            rastreio_log.warning(
+                "preferences.json | nao foi possivel salvar: %s", erro
+            )
 
     # =========================================================================
     # Estado da pasta
@@ -1205,6 +1348,7 @@ class AplicacaoNotasFiscais(QObject):
         configuracao = (
             self.janela.obter_configuracao()
         )
+        self._salvar_preferencias(configuracao)
 
         pasta = self._obter_pasta(
             mostrar_erro=True
@@ -1360,8 +1504,16 @@ class AplicacaoNotasFiscais(QObject):
                 "Processamento concluído com sucesso.\n\n"
                 f"PDFs encontrados: "
                 f"{resultado['quantidade_pdfs']}\n"
+                f"PDFs processados: "
+                f"{resultado.get('pdfs_processados', resultado['quantidade_pdfs'])}\n"
+                f"PDFs ignorados por já existirem: "
+                f"{resultado.get('pdfs_ignorados', 0)}\n"
                 f"XMLs encontrados: "
                 f"{resultado.get('quantidade_xml', 0)}\n"
+                f"XMLs processados: "
+                f"{resultado.get('xmls_processados', resultado.get('quantidade_xml', 0))}\n"
+                f"XMLs ignorados por já existirem: "
+                f"{resultado.get('xmls_ignorados', 0)}\n"
                 f"Notas lidas de XML: "
                 f"{resultado.get('xml_processados', 0)}\n"
                 f"Novas chaves: "
@@ -1498,14 +1650,24 @@ class AplicacaoNotasFiscais(QObject):
                 f"{resultado['quantidade_pdfs']}"
             ),
             (
+                "PDFs processados/ignorados: "
+                f"{resultado.get('pdfs_processados', resultado['quantidade_pdfs'])}/"
+                f"{resultado.get('pdfs_ignorados', 0)}"
+            ),
+            (
                 "XMLs encontrados: "
                 f"{resultado.get('quantidade_xml', 0)} "
                 f"(lidos: {resultado.get('xml_processados', 0)}, "
                 f"falhas: {resultado.get('xml_falhas', 0)})"
             ),
             (
+                "XMLs processados/ignorados: "
+                f"{resultado.get('xmls_processados', resultado.get('quantidade_xml', 0))}/"
+                f"{resultado.get('xmls_ignorados', 0)}"
+            ),
+            (
                 "PDFs com chave válida: "
-                f"{resultado['quantidade_pdfs'] - resultado.get('falhas_pdf', resultado['falhas'])}"
+                f"{resultado.get('pdfs_processados', resultado['quantidade_pdfs']) - resultado.get('falhas_pdf', resultado['falhas'])}"
             ),
             (
                 "Novas chaves: "
