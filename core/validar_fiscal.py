@@ -15,12 +15,12 @@ Responsabilidades
    quantidade x valor unitario, soma dos itens x total da nota, duplicidade de
    itens, conversao tonelada -> kg e itens sem identificacao confiavel.
 
-Principio: **nenhum digito e alterado apenas para o DV passar**. As unicas
-recuperacoes admitidas sao:
-    a) o digito verificador e RECALCULADO quando os 43 primeiros digitos
-       aparecem integralmente e a estrutura (UF, modelo, CNPJ, serie, numero)
-       confere com o documento;
-    b) confusoes tipicas de OCR (O/0, I/1, S/5, B/8, Z/2, G/6, '/1') sao
+Principio: **nenhum digito e alterado apenas para o DV passar**. O digito
+verificador pode ser calculado quando os 43 primeiros digitos aparecem
+integralmente, mas fica separado como evidencia de auditoria; o campo
+principal preserva exatamente os 43 digitos lidos e continua invalido ate que
+o DV seja lido. As unicas recuperacoes admitidas sao:
+    a) confusoes tipicas de OCR (O/0, I/1, S/5, B/8, Z/2, G/6, '/1') sao
        desfeitas NO TEXTO LIDO, preservando os digitos originais como
        candidatos auditaveis.
 Sem isso, a chave fica ``chave_valida = False`` com os candidatos guardados.
@@ -378,9 +378,9 @@ def _candidatos_de_faixa(faixa: dict, ctx: dict) -> list:
     """Gera os candidatos de UMA faixa, com o metodo de obtencao.
 
     - 44+ digitos : todas as janelas de 44 digitos.
-    - 43 digitos  : chave remontada com DV recalculado - somente quando a
-                    estrutura (UF, modelo, CNPJ, serie, numero) confere com o
-                    documento. O DV e deterministico: nao se "adivinha" digito.
+    - 43 digitos  : preserva a base lida. O DV e calculado apenas como
+                    testemunha de auditoria; a chave exportada continua com
+                    43 digitos e ``valida=False``.
     - menos de 43 : sem candidato (a faixa fica registrada como insuficiente).
     """
     digitos = faixa["digitos"]
@@ -409,11 +409,19 @@ def _candidatos_de_faixa(faixa: dict, ctx: dict) -> list:
             return out
         chave = base + dv
         av = avaliar_chave(chave, ctx)
-        # o DV recalculado so vira candidato se a estrutura for confirmada
-        # por OUTROS campos do documento (nunca por conta do DV)
-        if av["reforco"] < 1:
-            return out
-        av["metodo"] = "DV recalculado sobre 43 digitos (estrutura conferida)"
+        # O DV recalculado nao e incorporado ao valor principal. Ele fica
+        # somente como evidencia deterministica para revisao; os 43 digitos
+        # lidos do OCR sao sempre preservados, mesmo sem contexto adicional.
+        av["chave_base_43"] = base
+        av["chave_com_dv_recalculado"] = chave
+        av["dv_estimado"] = dv
+        av["valida"] = False
+        av["motivos"] = list(av.get("motivos") or [])
+        av["motivos"].append("43 digitos lidos; digito verificador ausente")
+        av["metodo"] = ("43 digitos lidos (DV estimado apenas para auditoria)"
+                        if av["reforco"] < 1 else
+                        "43 digitos lidos (estrutura conferida; DV estimado "
+                        "apenas para auditoria)")
         av["origem"] = faixa["origem"]
         av["evidencia"] = {"pagina": faixa["pagina"], "x": faixa["x"],
                            "y": faixa["y"], "bruto": faixa["bruto"]}
@@ -453,8 +461,8 @@ def escolher_chave(itens, ctx: dict) -> dict:
 
     * ``valida=True``  somente quando ha DV valido E confirmacao cruzada com
       outros campos (rever :func:`avaliar_chave`).
-    * Sem confirmacao, a chave retornada e o melhor candidato COM DV valido
-      (nunca uma sequencia remendada) e ``valida=False``.
+    * Quando somente 43 digitos sao lidos, eles sao retornados no campo
+      ``chave`` e ``valida=False``; o DV estimado fica separado na auditoria.
     * Sem qualquer candidato, ``chave=None``.
     """
     cands, faixas = candidatos_chave(itens, ctx)
@@ -470,28 +478,41 @@ def escolher_chave(itens, ctx: dict) -> dict:
     if validos:
         melhor = validos[0]
     else:
-        # nao ha chave confirmada: mantem a melhor com DV valido, mas sinaliza
+        # nao ha chave confirmada: mantem a melhor evidencia disponivel, mas
+        # distingue o DV realmente lido do DV apenas estimado.
         comp_dv = [c for c in cands if c["checks"].get("dv")]
         if comp_dv:
             melhor = comp_dv[0]
-            alertas.append(
-                "chave com DV valido, porem SEM confirmacao cruzada com os "
-                "demais campos da nota - revisar manualmente")
+            if melhor.get("chave_base_43"):
+                alertas.append(
+                    "chave com DV apenas estimado; os 43 digitos foram "
+                    "preservados sem confirmacao - revisar manualmente")
+            else:
+                alertas.append(
+                    "chave com DV valido, porem SEM confirmacao cruzada com "
+                    "os demais campos da nota - revisar manualmente")
         else:
             alertas.append(
                 "nenhuma sequencia de 44 digitos com DV valido foi lida")
     for m in melhor.get("motivos") or []:
         alertas.append(f"chave: {m}")
     metodo = melhor.get("metodo") or ""
+    chave_retorno = melhor.get("chave_base_43") or melhor.get("chave")
+    dv_estimado = melhor.get("dv_estimado")
+    chave_reconstruida = melhor.get("chave_com_dv_recalculado")
+    if melhor.get("chave_base_43"):
+        alertas.append("chave parcial preservada com 43 digitos; DV ausente")
     if not melhor["valida"]:
         confianca = "baixa"
     elif metodo.startswith("leitura direta") and not melhor.get("nota_ocr"):
         confianca = "alta"
     else:
         confianca = "media"
-    return {"chave": melhor["chave"], "valida": bool(melhor["valida"]),
+    return {"chave": chave_retorno, "valida": bool(melhor["valida"]),
             "metodo": metodo,
             "confianca": confianca, "motivos": melhor.get("motivos"),
+            "chave_dv_estimado": dv_estimado,
+            "chave_reconstruida": chave_reconstruida,
             "candidatos": cands, "faixas": faixas, "alertas": alertas}
 
 
@@ -712,11 +733,13 @@ if __name__ == "__main__":  # pragma: no cover
     itens43 = [_item("CHAVEDEACESSO"),
                _item(BASE43_8647, x=2035.0, y=545.0)]
     res43 = escolher_chave(itens43, ctx7)
-    checar("chave 8647 (43 digitos): recuperada com DV recalculado",
-           res43["chave"], BASE43_8647 + dv_mod11(BASE43_8647))
-    checar("chave 8647 (43 digitos): valida", res43["valida"], True)
+    checar("chave 8647 (43 digitos): base preservada",
+           res43["chave"], BASE43_8647)
+    checar("chave 8647 (43 digitos): DV separado",
+           res43["chave_dv_estimado"], dv_mod11(BASE43_8647))
+    checar("chave 8647 (43 digitos): nao validada sem DV", res43["valida"], False)
     checar("chave 8647 (43 digitos): metodo",
-           "DV recalculado" in (res43["metodo"] or ""), True)
+           "DV estimado" in (res43["metodo"] or ""), True)
 
     itens42 = [_item("CHAVEDEACESSO"),
                _item(BASE42_8649, x=2055.0, y=266.0)]

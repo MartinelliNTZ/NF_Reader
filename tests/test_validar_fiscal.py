@@ -104,14 +104,16 @@ class TestChaveComEvidencia(unittest.TestCase):
         self.assertFalse(av["checks"]["modelo"])
         self.assertFalse(av["valida"])
 
-    def test_chave_de_43_digitos_recalcula_dv_com_evidencia(self):
+    def test_chave_de_43_digitos_e_preservada_com_dv_separado(self):
         itens = [_item("CHAVEDEACESSO"), _item(BASE43_8647, x=2035.0, y=545.0)]
         res = escolher_chave(itens, _ctx(numero="008647",
                                          data_emissao="18/07/2022"))
-        self.assertEqual(res["chave"], _revalidar(BASE43_8647))
-        self.assertTrue(res["valida"])
-        self.assertIn("DV recalculado", res["metodo"])
-        self.assertEqual(res["confianca"], "media")
+        self.assertEqual(res["chave"], BASE43_8647)
+        self.assertFalse(res["valida"])
+        self.assertEqual(res["chave_reconstruida"], _revalidar(BASE43_8647))
+        self.assertEqual(res["chave_dv_estimado"],
+                         dv_mod11(BASE43_8647))
+        self.assertIn("43 digitos lidos", res["metodo"])
 
     def test_chave_de_42_digitos_nao_e_inventada(self):
         itens = [_item("CHAVEDEACESSO"),

@@ -9,6 +9,8 @@ Versao 0.2.0.0 - 10/12/2026 10:27:24 (America/Sao_Paulo)
   títulos de seção incompletos e separação entre item, impostos e observações.
 - Adicionada a confirmação de toneladas pela relação quantidade/peso líquido,
   preservando a conversão derivada para kg.
+- Quando apenas 43 dígitos da chave são lidos, a base é preservada no campo
+  principal; o DV estimado e a chave reconstruída ficam separados para auditoria.
 - Incluídos testes de regressão para os layouts fragmentados observados na OS
   039.
 

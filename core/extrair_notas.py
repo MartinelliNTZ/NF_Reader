@@ -1008,8 +1008,16 @@ def extrair_infos(itens, arquivo_rel, dpi=DPI_REFERENCIA):
     info["chave_valida"] = bool(res_chave["valida"])
     info["chave_metodo"] = res_chave["metodo"]
     info["chave_confianca"] = res_chave.get("confianca")
+    info["chave_dv_estimado"] = res_chave.get("chave_dv_estimado")
+    info["chave_reconstruida"] = res_chave.get("chave_reconstruida")
     info["chave_candidatos"] = [
-        {"chave": c["chave"], "dv_valido": bool(c["checks"].get("dv")),
+        {"chave": c.get("chave_base_43") or c["chave"],
+         "chave_reconstruida": c.get("chave_com_dv_recalculado"),
+         "dv_estimado": c.get("dv_estimado"),
+         "dv_valido": (bool(c["checks"].get("dv"))
+                       and not c.get("chave_base_43")),
+         "dv_estimado_valido": (bool(c.get("chave_base_43"))
+                                 and bool(c["checks"].get("dv"))),
          "confirmada": bool(c["valida"]), "score": c["score"],
          "metodo": c.get("metodo"),
          "checks": {k: bool(v) for k, v in (c["checks"] or {}).items()},
@@ -1020,7 +1028,15 @@ def extrair_infos(itens, arquivo_rel, dpi=DPI_REFERENCIA):
         {"origem": f["origem"], "n_digitos": f["n_digitos"],
          "bruto": f["bruto"], "pagina": f["pagina"], "x": f["x"],
          "y": f["y"]} for f in res_chave["faixas"][:6]]
-    dec = decompor_chave(chave) if chave else None
+    # Com uma chave parcial de 43 digitos, a base lida ainda permite expor
+    # campos estruturais como UF/CNPJ/serie para auditoria. A chave continua
+    # invalida e o DV estimado nao e promovido ao campo principal.
+    chave_limpa = re.sub(r"\D", "", str(chave or ""))
+    chave_para_estrutura = (
+        chave if len(chave_limpa) == 44
+        else res_chave.get("chave_reconstruida"))
+    dec = (decompor_chave(chave_para_estrutura)
+           if chave_para_estrutura else None)
     if dec:
         info["chave_uf"] = dec["uf"]
         info["chave_cnpj_emitente"] = dec["cnpj"]
@@ -1036,6 +1052,16 @@ def extrair_infos(itens, arquivo_rel, dpi=DPI_REFERENCIA):
         if not info["serie"]:
             info["serie"] = str(int(dec["serie"]))
             ev_serie = {"metodo": "serie embutida na chave confirmada"}
+    elif dec and res_chave.get("chave_reconstruida"):
+        # Os 43 digitos ja lidos carregam a estrutura fiscal, mas a ausencia
+        # do DV impede a confirmacao. Preenche apenas o que estiver ausente e
+        # deixa a origem explicitamente marcada para revisao manual.
+        if not info["numero_nota"]:
+            info["numero_nota"] = str(dec["numero_int"])
+            ev_numero = {"metodo": "numero embutido na chave parcial (DV ausente)"}
+        if not info["serie"]:
+            info["serie"] = str(int(dec["serie"]))
+            ev_serie = {"metodo": "serie embutida na chave parcial (DV ausente)"}
     info["numero_nota_normalizado"] = (
         int(re.sub(r"\D", "", str(info["numero_nota"])))
         if info["numero_nota"] else None)

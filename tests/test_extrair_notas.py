@@ -27,19 +27,26 @@ class TestNotasReais(unittest.TestCase):
         cls.notas = {arquivo: nota_da_fixture(arquivo, cls.fixtures)
                      for arquivo in cls.fixtures}
 
-    def test_chave_confirmada_em_sete_notas(self):
+    def test_chave_confirmada_em_seis_notas(self):
         for arquivo, nota in self.notas.items():
-            if arquivo == "8649.pdf":       # chave ilegivel (42 digitos)
+            if arquivo in ("8647.pdf", "8649.pdf"):
+                # 8647 tem a base completa de 43 digitos, mas o DV nao foi
+                # lido; 8649 tem apenas 42 digitos.
                 continue
             self.assertTrue(nota["chave_valida"], arquivo)
             self.assertTrue(nota["chave_de_acesso"].startswith("51"),
                             f"{arquivo}: UF deve ser MT (51)")
 
-    def test_8647_usa_a_chave_correta_e_nao_a_remendada(self):
+    def test_8647_preserva_a_chave_parcial_e_separa_o_dv(self):
         nota = self.notas["8647.pdf"]
-        self.assertEqual(nota["chave_de_acesso"], CHAVE_8647)
-        self.assertIn("DV recalculado", nota["chave_metodo"])
+        self.assertEqual(nota["chave_de_acesso"], CHAVE_8647[:43])
+        self.assertFalse(nota["chave_valida"])
+        self.assertEqual(nota["chave_dv_estimado"], CHAVE_8647[-1])
+        self.assertEqual(nota["chave_reconstruida"], CHAVE_8647)
+        self.assertIn("43 digitos lidos", nota["chave_metodo"])
         self.assertEqual(nota["chave_uf"], "MT")
+        self.assertFalse(nota["chave_candidatos"][0]["dv_valido"])
+        self.assertTrue(nota["chave_candidatos"][0]["dv_estimado_valido"])
         for candidato in nota["chave_candidatos"]:
             self.assertNotEqual(candidato["chave"], CHAVE_BOGUS_8647)
 
